@@ -7,6 +7,7 @@ pub mod image;
 pub mod instance;
 pub mod log;
 pub mod media;
+pub mod owner;
 pub mod toasts;
 pub mod volume;
 pub mod startup;

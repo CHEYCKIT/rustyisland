@@ -56,6 +56,8 @@ pub struct Island {
     maximized: bool,
     pinned: bool,
     pointer_inside: bool,
+    /// Shown on purpose while hidden: the pointer is on the wake strip, so the island answers it.
+    revealed: bool,
     hover_since: Option<f64>,
     leave_since: Option<f64>,
     peek_until: Option<f64>,
@@ -71,6 +73,7 @@ impl Island {
             maximized: false,
             pinned: false,
             pointer_inside: false,
+            revealed: false,
             hover_since: None,
             leave_since: None,
             peek_until: None,
@@ -89,8 +92,14 @@ impl Island {
         self.pinned
     }
 
+    /// Hidden by a full-screen program or a maximized window (the user's switches), whatever the pointer is doing.
+    pub fn hidden(&self) -> bool {
+        (self.fullscreen && self.timing.hide_on_fullscreen) || (self.maximized && self.timing.hide_on_maximized)
+    }
+
+    /// Shown: nothing hides it, the pointer revealed it on the wake strip, or it is pinned (the pin beats a full-screen program).
     pub fn visible(&self) -> bool {
-        !((self.fullscreen && self.timing.hide_on_fullscreen) || (self.maximized && self.timing.hide_on_maximized))
+        self.pinned || self.revealed || !self.hidden()
     }
 
     pub fn target(&self) -> Target {
@@ -98,25 +107,31 @@ impl Island {
     }
 
     /// The pointer moved onto (`true`) or off (`false`) the island: the wake strip while closed, the whole shape while open.
-    /// Only the change matters; calling it again with the same value does nothing.
+    /// Only the change matters; calling it again with the same value does nothing. While hidden, the wake strip still counts:
+    /// reaching the top edge reveals the island (it hides again when the pointer leaves).
     pub fn pointer(&mut self, now: f64, inside: bool) {
         if inside == self.pointer_inside {
             return;
         }
         self.pointer_inside = inside;
-        if !self.visible() {
-            return;
-        }
         if inside {
             self.leave_since = None;
-            if self.mode != Mode::Open && self.timing.open_on_hover {
+            if self.hidden() {
+                self.revealed = true;
+            }
+            if self.visible() && self.mode != Mode::Open && self.timing.open_on_hover {
                 self.hover_since = Some(now);
                 self.tick(now);
             }
         } else {
+            self.revealed = false;
             self.hover_since = None;
-            if self.mode == Mode::Open && !self.pinned {
+            if self.mode == Mode::Open && !self.pinned && self.visible() {
                 self.leave_since = Some(now);
+            }
+            // hidden again: nothing is due any more, so the close does not wait for the grace period
+            if !self.visible() {
+                self.close();
             }
         }
     }
@@ -144,6 +159,10 @@ impl Island {
         }
         self.pinned = !self.pinned;
         self.leave_since = if !self.pinned && !self.pointer_inside { Some(now) } else { None };
+        // unpinned into a hidden state (full screen, maximized): nothing is due any more
+        if !self.visible() {
+            self.close();
+        }
     }
 
     pub fn select_tab(&mut self, tab: Tab) {
@@ -159,13 +178,19 @@ impl Island {
         }
     }
 
-    /// A program went full screen (or left it).
+    /// The pointer is on the wake strip while hidden: the island is answering it (shown as the strip growing).
+    pub fn revealed(&self) -> bool {
+        self.revealed
+    }
+
+    /// A program went full screen (or left it). A pinned island stays: the pin is the user's "show it anyway".
     pub fn fullscreen(&mut self, on: bool) {
         if self.fullscreen == on {
             return;
         }
         self.fullscreen = on;
-        if !self.visible() {
+        if self.hidden() && !self.pinned {
+            self.revealed = false;
             self.close();
         }
     }
@@ -176,7 +201,8 @@ impl Island {
             return;
         }
         self.maximized = on;
-        if !self.visible() {
+        if self.hidden() && !self.pinned {
+            self.revealed = false;
             self.close();
         }
     }
@@ -379,13 +405,49 @@ mod tests {
         i.fullscreen(true);
         assert!(!i.visible());
         assert_eq!(i.mode(), Mode::Closed);
-        i.pointer(1.0, true);
-        i.notification(1.0);
-        i.tick(10.0);
-        assert_eq!(i.mode(), Mode::Closed, "nothing opens or peeks while hidden");
-        assert_eq!(i.next_deadline(), None);
         i.fullscreen(false);
         assert!(i.visible());
+    }
+
+    #[test]
+    fn the_wake_strip_reveals_a_hidden_island_and_leaving_hides_it_again() {
+        let mut i = Island::new(Timing { hide_on_maximized: true, ..Timing::default() });
+        i.maximized(true);
+        assert!(!i.visible());
+        i.pointer(1.0, true);
+        assert!(i.visible(), "the pointer on the wake strip reveals it");
+        i.tick(1.2);
+        assert_eq!(i.mode(), Mode::Open, "and the usual hover delay opens it");
+        i.pointer(3.0, false);
+        assert!(!i.visible());
+        assert_eq!(i.mode(), Mode::Closed, "leaving closes it at once: nothing is due while hidden");
+        i.maximized(false);
+        assert!(i.visible());
+    }
+
+    #[test]
+    fn hidden_without_the_pointer_still_ignores_everything() {
+        let mut i = Island::new(Timing { hide_on_fullscreen: true, ..Timing::default() });
+        i.fullscreen(true);
+        i.notification(1.0);
+        i.tick(10.0);
+        assert_eq!(i.mode(), Mode::Closed);
+        assert!(!i.visible());
+        assert_eq!(i.next_deadline(), None);
+    }
+
+    #[test]
+    fn the_pin_beats_a_full_screen_program() {
+        let mut i = island();
+        i.click(0.0);
+        i.pointer(0.0, true);
+        i.toggle_pin(0.5);
+        i.fullscreen(true);
+        assert!(i.visible(), "pinned stays on top of the full-screen program");
+        assert_eq!(i.mode(), Mode::Open);
+        assert!(i.pinned());
+        i.toggle_pin(1.0);
+        assert!(!i.visible(), "unpinned while still hidden: it goes away at once");
     }
 
     #[test]

@@ -49,7 +49,7 @@ pub struct Settings {
     pub style: Style,
     pub backdrop: Backdrop,
     pub monitor: Monitor,
-    /// How big everything is, in percent of the default (60 to 160).
+    /// How big everything is, in percent of the default (60 to 110).
     pub size_percent: u32,
     /// The pill's gap to the top edge, in px at 100 % (0 to 48). The notch ignores it.
     pub pill_gap: u32,
@@ -70,6 +70,8 @@ pub struct Settings {
     pub music: bool,
     /// When a player starts (a video in the browser, say), the others that were playing are paused.
     pub music_pause_others: bool,
+    /// The closed island turns into the mini player for a few seconds when the song changes, even while paused.
+    pub mini_on_change: bool,
     /// Which players the music tab may show: everything, only the listed ones, or everything but the listed ones.
     pub music_filter: FilterMode,
     /// The players named in the filter (`Spotify.exe`, `Chrome`, ...); a name matches a player however Windows spells it.
@@ -80,8 +82,8 @@ pub struct Settings {
     /// Writes the clipboard history to disk so it survives a restart. Off by default: copied text can be a password.
     pub clipboard_persist: bool,
     pub start_with_windows: bool,
-    /// Fewer and shorter movements.
-    pub reduce_motion: bool,
+    /// Quits when rustyfiles does (it is the program that opens the island from its add-on page).
+    pub close_with_rustyfiles: bool,
 }
 
 impl Default for Settings {
@@ -101,13 +103,14 @@ impl Default for Settings {
             notification_seconds: 5,
             music: true,
             music_pause_others: false,
+            mini_on_change: true,
             music_filter: FilterMode::Off,
             music_apps: Vec::new(),
             clipboard: true,
             clipboard_max: 100,
             clipboard_persist: false,
             start_with_windows: false,
-            reduce_motion: false,
+            close_with_rustyfiles: false,
         }
     }
 }
@@ -115,7 +118,7 @@ impl Default for Settings {
 impl Settings {
     /// Every number pulled into its range.
     pub fn sanitized(mut self) -> Settings {
-        self.size_percent = self.size_percent.clamp(60, 160);
+        self.size_percent = self.size_percent.clamp(60, 110);
         self.pill_gap = self.pill_gap.min(48);
         self.hover_delay_ms = self.hover_delay_ms.min(1000);
         self.close_delay_ms = self.close_delay_ms.min(3000);
@@ -176,7 +179,7 @@ mod tests {
     #[test]
     fn out_of_range_values_are_pulled_in() {
         let s = Settings::parse("size_percent = 900\npill_gap = 400\nclipboard_max = 1\nnotification_seconds = 0\nhover_delay_ms = 99999\n").unwrap();
-        assert_eq!((s.size_percent, s.pill_gap, s.clipboard_max, s.notification_seconds, s.hover_delay_ms), (160, 48, 10, 2, 1000));
+        assert_eq!((s.size_percent, s.pill_gap, s.clipboard_max, s.notification_seconds, s.hover_delay_ms), (110, 48, 10, 2, 1000));
     }
 
     #[test]

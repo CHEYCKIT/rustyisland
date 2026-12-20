@@ -62,6 +62,9 @@ pub const MINI_SIZE: (f32, f32) = (250.0, 32.0);
 pub const PEEK_SIZE: (f32, f32) = (380.0, 66.0);
 /// The transparent margin around the open island for its shadow.
 pub const SHADOW_MARGIN: f32 = 36.0;
+/// How tall the wake strip is at 100 %: a thin line at the very top edge that reveals a hidden island — the pointer has
+/// to be thrown at the very top of the screen to find it.
+pub const WAKE_H: f32 = 4.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Layout {
@@ -80,7 +83,7 @@ pub struct Layout {
 
 /// The layout on `monitor` (logical px, screen coordinates). `size_percent` is Settings::size_percent.
 pub fn layout(style: Style, size_percent: u32, pill_gap: u32, monitor: RectF) -> Layout {
-    let k = size_percent.clamp(60, 160) as f32 / 100.0;
+    let k = size_percent.clamp(60, 110) as f32 / 100.0;
     let gap = if style == Style::Pill { pill_gap.min(48) as f32 * k } else { 0.0 };
     let (cw, ch) = match style {
         Style::Notch => CLOSED_NOTCH,
@@ -140,9 +143,9 @@ pub fn hit(shape: RectF, x: f32, y: f32) -> bool {
 }
 
 /// The invisible strip along the top edge that wakes a closed island, in screen coordinates: as wide as the closed island,
-/// one logical px tall at the screen edge so a pointer thrown at the top always lands on it (a notch is at y = 0).
+/// [`WAKE_H`] tall at the screen edge so a pointer thrown at the top always lands on it (a notch is at y = 0).
 pub fn wake_zone(l: &Layout) -> RectF {
-    RectF::new(l.window.x + l.closed.x, l.window.y, l.closed.w, l.closed.bottom())
+    RectF::new(l.window.x + l.closed.x, l.window.y, l.closed.w, (WAKE_H * l.scale).min(l.closed.h))
 }
 
 #[cfg(test)]
@@ -178,7 +181,7 @@ mod tests {
     #[test]
     fn open_island_fits_in_the_window_with_room_for_the_shadow() {
         for style in [Style::Notch, Style::Pill] {
-            for pct in [60, 100, 160] {
+            for pct in [60, 100, 110] {
                 let l = layout(style, pct, 48, MON);
                 let win = RectF::new(0.0, 0.0, l.window.w, l.window.h);
                 assert_eq!(l.open.clipped_to(win), l.open, "{style:?} {pct}");
@@ -190,9 +193,9 @@ mod tests {
     #[test]
     fn size_percent_scales_everything() {
         let a = layout(Style::Notch, 100, 8, MON);
-        let b = layout(Style::Notch, 150, 8, MON);
-        assert!((b.open.w / a.open.w - 1.5).abs() < 0.01);
-        assert!((b.closed.h / a.closed.h - 1.5).abs() < 0.03);
+        let b = layout(Style::Notch, 110, 8, MON);
+        assert!((b.open.w / a.open.w - 1.1).abs() < 0.01);
+        assert!((b.closed.h / a.closed.h - 1.1).abs() < 0.03);
     }
 
     #[test]
@@ -228,8 +231,9 @@ mod tests {
         let l = layout(Style::Pill, 100, 20, MON);
         let z = wake_zone(&l);
         assert_eq!(z.y, 0.0);
-        // even a floating pill wakes when the pointer is thrown at the top edge above it
+        // a thin strip at the very top: even a floating pill wakes when the pointer is thrown at the top edge above it
+        assert!(z.h <= WAKE_H * l.scale + 0.01);
         assert!(z.contains(960.0, 0.0));
-        assert!(z.bottom() >= l.closed.bottom());
+        assert!(z.contains(960.0, z.h - 0.01));
     }
 }
