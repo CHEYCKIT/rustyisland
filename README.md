@@ -7,6 +7,7 @@ It sits at the top of the screen and opens when you hover it. Five things, done 
 - **Music**: what is playing, with cover art (click it to open the player app), play/pause, previous, next, song-colored seek bar with hover time, volume slider with click-to-mute, and a cover-blur toggle (any app that shows up in Windows' media controls). A player filter in Settings whitelists or blacklists apps.
 - **Calendar**: reads rustyfiles' cached calendar (`%APPDATA%\rustyfiles\calendar*.ics`) with a week strip and upcoming reminder display in the closed notch.
 - **Timer**: countdown timer with presets, quick adjustments, completion chime, and a compact mini-notch countdown while running.
+- **Focus**: one countdown with no break rounds (in the Timer tab). Notification pop-ups are held while it runs; the notifications still arrive in their tab.
 - **Notifications**: Windows toasts appear in the island with app icons instead of as pop-ups, and peek even while hidden in full screen, maximized, or Always hide mode.
 - **Clipboard**: a searchable history of copied text and images, with thumbnails and pins. Click an entry to copy it again.
 

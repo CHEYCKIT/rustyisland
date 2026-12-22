@@ -4,6 +4,12 @@ pub const PRESETS_SECS: [u64; 5] = [60, 300, 600, 900, 1500];
 const MIN_SECS: u64 = 10;
 const MAX_SECS: u64 = 35_999;
 
+/// Lengths offered by the Focus view: one uninterrupted stretch, no break rounds.
+pub const FOCUS_PRESETS_SECS: [u64; 5] = [900, 1500, 2700, 3600, 5400];
+const FOCUS_DEFAULT_SECS: u64 = 1500;
+const FOCUS_MIN_SECS: u64 = 300;
+const FOCUS_MAX_SECS: u64 = 4 * 3600;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimerPhase {
     Idle,
@@ -37,6 +43,21 @@ impl Timer {
             paused_remaining: 300.0,
             finished_at: 0.0,
             phase: TimerPhase::Idle,
+        }
+    }
+
+    /// A countdown for a focus session, 25 minutes until another length is picked.
+    pub fn focus() -> Self {
+        let mut t = Self::new();
+        t.set_preset(FOCUS_DEFAULT_SECS);
+        t
+    }
+
+    /// Changes the length of a focus session that is not under way (5 minutes to 4 hours).
+    pub fn step_focus(&mut self, delta_secs: i64) {
+        if matches!(self.phase, TimerPhase::Idle | TimerPhase::Finished) {
+            let next = (self.selected_secs as i64 + delta_secs).clamp(FOCUS_MIN_SECS as i64, FOCUS_MAX_SECS as i64);
+            self.set_preset(next as u64);
         }
     }
 
@@ -227,6 +248,25 @@ mod tests {
         t.adjust(10.0, 60);
         assert!((t.remaining(10.0) - 110.0).abs() < 1e-6);
         assert!(t.progress(10.0) <= 1.0);
+    }
+
+    #[test]
+    fn focus_length_steps_only_between_sessions() {
+        let mut t = Timer::focus();
+        assert_eq!(t.selected_secs(), 1500);
+        t.step_focus(-3600);
+        assert_eq!(t.selected_secs(), FOCUS_MIN_SECS);
+        t.step_focus(100_000);
+        assert_eq!(t.selected_secs(), FOCUS_MAX_SECS);
+
+        t.set_preset(900);
+        t.start(0.0);
+        t.step_focus(300);
+        assert_eq!(t.selected_secs(), 900, "a running session keeps its length");
+        assert!(t.tick(900.0));
+        t.step_focus(300);
+        assert_eq!(t.selected_secs(), 1200);
+        assert_eq!(t.phase(), TimerPhase::Idle);
     }
 
     #[test]

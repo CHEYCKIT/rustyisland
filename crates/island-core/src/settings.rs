@@ -61,6 +61,8 @@ pub enum TimerView {
     Timer,
     Stopwatch,
     Clock,
+    /// One long countdown that holds notification pop-ups while it runs.
+    Focus,
 }
 
 /// How the clipboard tab lists its entries.
@@ -117,7 +119,7 @@ pub struct Settings {
     pub idle_notch: IdleNotch,
     /// The widgets the idle notch shows side by side (Date + Time + Battery, ...). Empty: falls back to `idle_notch`.
     pub idle_widgets: Vec<IdleNotch>,
-    /// The Timer tab's current view (Timer, Stopwatch or Clock).
+    /// The Timer tab's current view (Timer, Stopwatch, Clock or Focus).
     pub timer_view: TimerView,
     /// Clipboard entries as one-line rows or as cards.
     pub clip_layout: ClipLayout,
