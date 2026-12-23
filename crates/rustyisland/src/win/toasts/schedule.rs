@@ -36,9 +36,13 @@ impl Schedule {
         self.next = Some(now + CHECK);
         match snapshot() {
             Some(ids) => {
-                let changed = self.ids.as_ref() != Some(&ids);
+                // toast_ids returns sorted IDs. A pure dismissal cannot produce
+                // a new peek. Remember removals without asking WinRT to rescan.
+                let added = self.ids.as_ref().is_none_or(|old| {
+                    old != &ids && ids.iter().any(|id| old.binary_search(id).is_err())
+                });
                 self.ids = Some(ids);
-                changed
+                added
             }
             // Keep the last good snapshot across transient SQLite errors.
             None => self.last_success.is_none_or(|last| now.duration_since(last) >= FALLBACK),
@@ -82,8 +86,17 @@ mod tests {
             assert!(!s.due(now + CHECK * i, false, || Some(vec![1])));
         }
         assert!(s.due(now + CHECK * 601, false, || Some(vec![2])));
-        s.success(now + CHECK * 601);
-        assert!(s.due(now + CHECK * 602, false, || Some(vec![])));
+    }
+
+    #[test]
+    fn dismissals_update_the_snapshot_without_a_full_read() {
+        let now = Instant::now();
+        let mut s = Schedule::new(false, now);
+        assert!(s.due(now, false, || Some(vec![1, 2, 3])));
+        s.success(now);
+        assert!(!s.due(now + CHECK, false, || Some(vec![1, 3])));
+        assert!(!s.due(now + CHECK * 2, false, || Some(vec![])));
+        assert!(s.due(now + CHECK * 3, false, || Some(vec![2])));
     }
 
     #[test]
