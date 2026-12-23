@@ -253,10 +253,8 @@ fn load_settings() -> Settings {
             if let Some(dir) = path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            let s = Settings {
-                start_with_windows: true,
-                ..Settings::default()
-            };
+            // Starting with Windows is the user's choice, off until they turn it on in Settings.
+            let s = Settings::default();
             let _ = std::fs::write(&path, s.to_toml());
             win::startup::set(s.start_with_windows);
             s

@@ -51,7 +51,7 @@ The Devices tab shows the battery levels Windows knows about, mostly Bluetooth m
 
 - The clipboard history (text and images) lives in memory. It is written to disk (`clipboard.json` and `clips/`) only if you turn on **Keep clipboard history**.
 - Copies that password managers mark as sensitive (Windows' "exclude from history" formats) are never recorded.
-- Nothing you copy, play or receive is sent anywhere. The one network request: for a website's notification, its icon is fetched from that website itself (no third-party icon service).
+- Nothing you copy, play or receive is sent anywhere. The one network request: for a website's notification, that website's icon is fetched from the site, or from wherever its page keeps the icon (no third-party icon service).
 
 ## Settings
 
@@ -124,7 +124,7 @@ no dark line shows under the rim.
 
 0.5.1: the shell's own volume/brightness on-screen indicator is kept hidden while the island runs, so only the island's
 mini OSD appears (the host window is restored when the island exits).
-- **Start with Windows** is written again at every start, so it follows the new version folder after an update.
+- **Start with Windows** is off until you turn it on in Settings. Once on, it is written again at every start, so it follows the new version folder after an update.
 - **MusicBee** does not publish itself to Windows' media controls. Install the "Windows 10 media integration" / SMTC plugin for MusicBee (or any
   player that shows in the Windows volume flyout) and it appears in the island.
 - Notification pictures are not available: Windows gives the island the text and the app's icon only.

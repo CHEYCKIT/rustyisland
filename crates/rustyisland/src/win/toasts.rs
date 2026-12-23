@@ -14,7 +14,7 @@ use windows::Storage::Streams::DataReader;
 use windows::UI::Notifications::Management::{UserNotificationListener, UserNotificationListenerAccessStatus};
 use windows::UI::Notifications::{KnownNotificationBindings, NotificationKinds, UserNotification};
 use windows::Web::Http::HttpClient;
-use windows::core::HSTRING;
+use windows::core::{HSTRING, h};
 
 use super::image::{self, Raw};
 use super::{Event, Tx, unix_now};
@@ -62,21 +62,37 @@ fn resolve_logo(
 /// Icons of websites, by host, filled by the threads that fetch them.
 type SiteIcons = Arc<Mutex<HashMap<String, Option<Arc<Raw>>>>>;
 
-/// The site's own icon, asked from the site itself (no third-party icon service).
+/// One small download, None for anything but a plain success of at most 2 MB.
+fn download(client: &HttpClient, url: &str) -> Option<Vec<u8>> {
+    let uri = Uri::CreateUri(&HSTRING::from(url)).ok()?;
+    let buffer = client.GetBufferAsync(&uri).ok()?.join().ok()?;
+    let len = buffer.Length().ok()?;
+    if len == 0 || len > 2 * 1024 * 1024 {
+        return None;
+    }
+    let mut bytes = vec![0u8; len as usize];
+    DataReader::FromBuffer(&buffer).ok()?.ReadBytes(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// The site's own icon, asked from the site (no third-party icon service): its touch icon, then the icons its front
+/// page names, then `favicon.ico`.
 fn fetch_site_icon(host: &str) -> Option<Arc<Raw>> {
     let client = HttpClient::new().ok()?;
-    ["apple-touch-icon.png", "favicon.ico"].iter().find_map(|file| {
-        let uri = Uri::CreateUri(&HSTRING::from(format!("https://{host}/{file}"))).ok()?;
-        let buffer = client.GetBufferAsync(&uri).ok()?.join().ok()?;
-        let len = buffer.Length().ok()?;
-        if len == 0 || len > 2 * 1024 * 1024 {
-            return None;
-        }
-        let mut bytes = vec![0u8; len as usize];
-        DataReader::FromBuffer(&buffer).ok()?.ReadBytes(&mut bytes).ok()?;
-        let raw = image::decode(&bytes, 256)?;
+    // Without a User-Agent, which this client does not send by itself, many sites answer 403.
+    let _ = client
+        .DefaultRequestHeaders()
+        .and_then(|h| h.TryAppendWithoutValidation(h!("User-Agent"), h!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) rustyisland")));
+    let icon = |url: &str| {
+        let raw = image::decode(&download(&client, url)?, 256)?;
         image::has_visible_pixels(&raw).then(|| image::trim_icon(raw, 96))
-    })
+    };
+    icon(&format!("https://{host}/apple-touch-icon.png"))
+        .or_else(|| {
+            let page = download(&client, &format!("https://{host}/"))?;
+            web::icon_links(&String::from_utf8_lossy(&page), host).iter().find_map(|url| icon(url))
+        })
+        .or_else(|| icon(&format!("https://{host}/favicon.ico")))
 }
 
 /// Sends the toast on, with its website's icon when it has one: straight away if already known, else when it arrives.
@@ -92,8 +108,10 @@ fn deliver(tx: &Tx, sites: &SiteIcons, host: Option<String>, notif: Notif, icon:
         std::thread::spawn(move || {
             super::init_com();
             let found = fetch_site_icon(&host);
-            if let Ok(mut all) = sites.lock() {
-                all.insert(host, found.clone());
+            super::log::log(&format!("site icon for {host}: {}", if found.is_some() { "found" } else { "not found" }));
+            // only a success is kept: a site that could not be reached is asked again next time
+            if let (Some(icon), Ok(mut all)) = (&found, sites.lock()) {
+                all.insert(host, Some(icon.clone()));
             }
             if let Some(icon) = found {
                 let _ = tx.send(Event::ToastIcon { id, icon });
@@ -135,7 +153,14 @@ fn convert(n: &UserNotification) -> Option<(Notif, String, String, Option<String
     let title = lines.next().unwrap_or_else(|| app.clone());
     let body = lines.collect::<Vec<_>>().join("\n");
     // A website's notification carries its address as a line: use it for the icon and leave it out of the text.
-    let (host, body) = if web::is_browser(&aumid, &app) { web::take_origin(&body) } else { (None, body) };
+    let browser = web::is_browser(&aumid, &app);
+    let lines = body.lines().count();
+    let (host, body) = if browser { web::take_origin(&body) } else { (None, body) };
+    if browser {
+        // shapes only, never the text: says whether Windows handed over the site's address at all
+        let site = host.as_deref().unwrap_or("none");
+        super::log::log(&format!("web notification from {app}: {lines} lines after the title, site {site}"));
+    }
     Some((Notif { id, aumid: aumid.clone(), app: app.clone(), title, body, at: unix_now() }, aumid, app, host))
 }
 
