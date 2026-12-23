@@ -653,6 +653,7 @@ struct IslandView {
     seek_hold: HashMap<String, Instant>,
     drag_seek: Option<f32>,
     notif_scroll: ScrollHandle,
+    device_scroll: ScrollHandle,
     clip_scroll: ScrollHandle,
     settings_scroll: ScrollHandle,
     pin_hover: bool,
@@ -944,6 +945,7 @@ impl IslandView {
             seek_hold: HashMap::new(),
             drag_seek: None,
             notif_scroll: ScrollHandle::new(),
+            device_scroll: ScrollHandle::new(),
             clip_scroll: ScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
             pin_hover: false,
@@ -1318,7 +1320,7 @@ impl IslandView {
                     }
                     self.prune_imgs();
                 }
-                Event::Toast { notif, icon, peek } => {
+                Event::Toast { notif, icon, peek, silent } => {
                     let id = notif.id;
                     if self.feed.push(notif) {
                         if let Some(i) = icon {
@@ -1329,6 +1331,11 @@ impl IslandView {
                         self.toast_icons.retain(|k, _| live_ids.contains(k));
                         self.prune_imgs();
                         // A running focus session holds the pop-up; the notification is still listed in its tab.
+                        // One view makes the sound, however many monitors show the island. The island's own
+                        // notifications already chime.
+                        if peek && !silent && self.is_primary && self.settings.notification_sound && !is_own(id) && !popups_held() {
+                            win::sound::notification();
+                        }
                         if peek && (is_own(id) || !popups_held()) {
                             self.island.notification(now);
                             if self.island.hidden() {
@@ -1750,10 +1757,16 @@ impl IslandView {
     fn rows_in_tab(&self) -> usize {
         match self.island.tab() {
             Tab::Notifications => self.feed.len(),
-            Tab::Devices => self.devices.len(),
+            Tab::Devices => self.devices.len() + usize::from(self.pc_battery().is_some()),
             Tab::Clipboard => self.clip_entries().len(),
             _ => 1,
         }
+    }
+
+    /// This PC's own battery, when it has one: listed with the devices.
+    fn pc_battery(&self) -> Option<(u8, bool)> {
+        let b = self.sysinfo.battery;
+        b.percent.filter(|_| b.present).map(|p| (p, b.charging))
     }
 
     fn open_height_now(&self) -> f32 {
@@ -3158,7 +3171,7 @@ impl IslandView {
             body: format!("{} ({length})", self.tr("Time's up!")),
             at: win::unix_now(),
         };
-        let _ = self.tx.send(win::Event::Toast { notif, icon: None, peek: true });
+        let _ = self.tx.send(win::Event::Toast { notif, icon: None, peek: true, silent: true });
     }
 
     fn open_notif(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) {
@@ -3205,6 +3218,14 @@ impl IslandView {
             self.peek.retarget(now, 0.0, Spring::SNAP);
         }
         cx.notify();
+    }
+
+    /// Empties the list (#28): each listed notification leaves Windows' notification center too, as with its own X.
+    fn clear_notifs(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<u32> = self.feed.items().map(|n| n.id).collect();
+        for id in ids {
+            self.dismiss_notif(id, cx);
+        }
     }
 
     fn notif_card(&self, window: &mut Window, n: &island_core::notifications::Notif, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3341,7 +3362,25 @@ impl IslandView {
                     .child(msg),
             );
         }
-        self.scrolled("notif-list", &self.notif_scroll, col)
+        let list = self.scrolled("notif-list", &self.notif_scroll, col);
+        if self.feed.is_empty() {
+            return list.into_any_element();
+        }
+        let clear = div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .justify_end()
+            .child(self.chip_c("notif-clear", self.tr("Clear all"), false, cx, |t, _, cx| t.clear_notifs(cx)));
+        div()
+            .flex_1()
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(4.0 * k))
+            .child(clear)
+            .child(list)
+            .into_any_element()
     }
 
     fn chip(
@@ -4021,6 +4060,37 @@ impl IslandView {
                 },
             ));
         }
+        // At the row's right end: on when highlighted, like the choices beside it.
+        let sound = s.notification_sound;
+        idle_row = idle_row.child(
+            div()
+                .id("notif-sound")
+                .ml_auto()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0 * k))
+                .px(px(6.0 * k))
+                .py(px(2.5 * k))
+                .rounded_md()
+                .cursor_pointer()
+                .bg(rgba(if sound { p.chip_on_bg } else { p.chip_off_bg }))
+                .child(Self::icon("icons/bell.svg", 11.0 * k, if sound { p.chip_on_text } else { p.text }))
+                .child(
+                    div()
+                        .text_size(px(10.5 * k))
+                        .text_color(rgb(if sound { p.chip_on_text } else { p.text }))
+                        .child(self.tr("Sound")),
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    // turning it on plays it once, so it is known before a notification arrives
+                    if !this.settings.notification_sound {
+                        win::sound::notification();
+                    }
+                    this.edit(window, cx, |s| s.notification_sound = !s.notification_sound);
+                })),
+        );
         let mut backdrops = div().flex().flex_row().gap(px(3.0 * k));
         for (id, label, b) in [
             ("bd-glass", self.tr("HyperGlass"), Backdrop::HyperGlass),
@@ -4362,26 +4432,27 @@ impl IslandView {
     fn devices_body(&self) -> impl IntoElement {
         let k = self.layout.scale;
         let p = self.pal;
-        let mut list: Vec<(SharedString, &str, u8, bool)> = self
+        // name, icon, what it is, level, charging
+        let mut list: Vec<(SharedString, &str, SharedString, u8, bool)> = self
             .devices
             .iter()
             .map(|d| {
-                let icon = match d.kind {
-                    Kind::Mouse => "icons/mouse.svg",
-                    Kind::Keyboard => "icons/keyboard.svg",
-                    Kind::Headphones => "icons/headphones.svg",
-                    Kind::Speaker => "icons/speaker.svg",
-                    Kind::Controller => "icons/gamepad-2.svg",
-                    Kind::Pen => "icons/pen.svg",
-                    Kind::Phone => "icons/smartphone.svg",
-                    Kind::Other => "icons/bluetooth.svg",
+                let (icon, kind) = match d.kind {
+                    Kind::Mouse => ("icons/mouse.svg", "Mouse"),
+                    Kind::Keyboard => ("icons/keyboard.svg", "Keyboard"),
+                    Kind::Headphones => ("icons/headphones.svg", "Headphones"),
+                    Kind::Speaker => ("icons/speaker.svg", "Speaker"),
+                    Kind::Controller => ("icons/gamepad-2.svg", "Controller"),
+                    Kind::Pen => ("icons/pen.svg", "Pen"),
+                    Kind::Phone => ("icons/smartphone.svg", "Phone"),
+                    Kind::Other => ("icons/bluetooth.svg", "Bluetooth"),
                 };
-                (d.name.clone().into(), icon, d.percent, false)
+                (d.name.clone().into(), icon, self.tr(kind).to_string().into(), d.percent, false)
             })
             .collect();
-        let battery = self.sysinfo.battery;
-        if let (true, Some(percent)) = (battery.present, battery.percent) {
-            list.insert(0, (self.tr("This PC").to_string().into(), "icons/laptop.svg", percent, battery.charging));
+        if let Some((percent, charging)) = self.pc_battery() {
+            let state = if charging { self.tr("Charging") } else { self.tr("On battery") };
+            list.insert(0, (self.tr("This PC").to_string().into(), "icons/laptop.svg", state.to_string().into(), percent, charging));
         }
         if list.is_empty() {
             return div()
@@ -4401,7 +4472,10 @@ impl IslandView {
                 )
                 .into_any_element();
         }
-        let cards = list.into_iter().take(12).map(|(name, icon, percent, charging)| {
+        // Few devices: a wide row each. More: two columns. The name wraps to a second line before it is ever cut.
+        let wide = list.len() <= geometry::DEVICES_ONE_COLUMN;
+        let height = if wide { geometry::DEVICE_ROW_H } else { geometry::DEVICE_TILE_H };
+        let tiles = list.into_iter().map(|(name, icon, what, percent, charging)| {
             let level = if charging {
                 0x34c759
             } else if percent <= 15 {
@@ -4411,48 +4485,65 @@ impl IslandView {
             } else {
                 0x34c759
             };
+            let chip = if wide { 34.0 } else { 26.0 };
+            let badge = div()
+                .size(px(chip * k))
+                .flex_none()
+                .rounded(px(9.0 * k))
+                .bg(rgba(p.chip_off_bg))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(Self::icon(icon, chip * 0.53 * k, p.text));
+            let label = div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .line_clamp(if wide { 1 } else { 2 })
+                        .text_size(px(if wide { 12.5 } else { 11.0 } * k))
+                        .line_height(px(if wide { 16.0 } else { 13.0 } * k))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(p.text))
+                        .child(name),
+                )
+                .when(wide, |d| d.child(div().text_size(px(10.5 * k)).text_color(rgb(p.dim)).child(what)));
+            let amount = div()
+                .flex_none()
+                .font_family(self.display_font.clone())
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(if wide { 18.0 } else { 12.5 } * k))
+                .text_color(rgb(if percent <= 15 && !charging { level } else { p.text }))
+                .child(format!("{percent}%"));
             div()
-                .w(relative(0.232))
-                .h(px(92.0 * k))
-                .p(px(8.0 * k))
-                .rounded(px(14.0 * k))
+                .w(relative(if wide { 1.0 } else { 0.49 }))
+                .h(px(height * k))
+                .flex_none()
+                .px(px(8.0 * k))
+                .rounded(px(12.0 * k))
                 .bg(rgba(p.card))
                 .flex()
                 .flex_col()
-                .justify_between()
+                .justify_center()
+                .gap(px(5.0 * k))
+                .child(div().flex().flex_row().items_center().gap(px(7.0 * k)).child(badge).child(label).child(amount))
                 .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .justify_between()
-                        .items_center()
-                        .child(Self::icon(icon, 18.0 * k, p.text))
-                        .child(
-                            div()
-                                .font_family(self.display_font.clone())
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(px(17.0 * k))
-                                .text_color(rgb(p.text))
-                                .child(format!("{percent}%")),
-                        ),
-                )
-                .child(div().truncate().text_size(px(11.5 * k)).text_color(rgb(p.dim)).child(name))
-                .child(
-                    div().w_full().h(px(4.0 * k)).rounded_full().bg(rgba(p.track)).child(
+                    div().w_full().h(px(3.0 * k)).rounded_full().bg(rgba(p.track)).child(
                         div().h_full().rounded_full().w(relative(percent as f32 / 100.0)).bg(rgb(level)),
                     ),
                 )
         });
-        div()
-            .flex_1()
+        let grid = div()
             .flex()
             .flex_row()
             .flex_wrap()
             .content_start()
-            .gap(px(8.0 * k))
-            .pt(px(4.0 * k))
-            .children(cards)
-            .into_any_element()
+            .justify_between()
+            .gap_y(px(geometry::DEVICE_GAP * k))
+            .children(tiles);
+        self.scrolled("device-list", &self.device_scroll, grid).into_any_element()
     }
 
     fn calendar_body(&self, cx: &mut Context<Self>) -> impl IntoElement {

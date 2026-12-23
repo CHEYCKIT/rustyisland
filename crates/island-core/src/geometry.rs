@@ -122,6 +122,12 @@ pub fn layout(style: Style, size_percent: u32, pill_gap: u32, monitor: RectF) ->
     Layout { window, closed: rect(cw, ch), peek: rect(pw, ph), mini: rect(mw, mh), osd: rect(dw, dh), open: rect(ow, oh), closed_radii, open_radii, scale: k }
 }
 
+/// The Devices tab: up to this many devices get a full-width row each, more share two columns.
+pub const DEVICES_ONE_COLUMN: usize = 3;
+pub const DEVICE_ROW_H: f32 = 52.0;
+pub const DEVICE_TILE_H: f32 = 60.0;
+pub const DEVICE_GAP: f32 = 6.0;
+
 /// How tall the open island is for a tab, in design px at 100 %. `items` is how many rows the tab lists.
 pub fn open_height(tab: crate::state::Tab, items: usize) -> f32 {
     use crate::state::Tab;
@@ -130,10 +136,18 @@ pub fn open_height(tab: crate::state::Tab, items: usize) -> f32 {
         Tab::Music => 168.0,
         Tab::Calendar => if items > 1 { OPEN_SIZE.1 } else { 238.0 },
         Tab::Timer => 206.0,
-        Tab::Notifications => (bar + 12.0 + 64.0 * items.clamp(1, 5) as f32).clamp(136.0, OPEN_SIZE.1),
+        // the list, under its "Clear all" line once there is something to clear
+        Tab::Notifications => {
+            let clear = if items > 0 { 24.0 } else { 0.0 };
+            (bar + 12.0 + clear + 64.0 * items.clamp(1, 5) as f32).clamp(136.0, OPEN_SIZE.1)
+        }
         Tab::Clipboard => (bar + 12.0 + 36.0 + 38.0 * items.clamp(1, 8) as f32).clamp(168.0, OPEN_SIZE.1),
-        // cards of battery levels, four to a row
-        Tab::Devices => (bar + 20.0 + 100.0 * items.div_ceil(4).clamp(1, 3) as f32).clamp(168.0, OPEN_SIZE.1),
+        // nothing to list: room for the explanation; else one row each, or two columns from four on
+        Tab::Devices if items == 0 => 150.0,
+        Tab::Devices => {
+            let (rows, row) = if items <= DEVICES_ONE_COLUMN { (items, DEVICE_ROW_H) } else { (items.div_ceil(2), DEVICE_TILE_H) };
+            (bar + 16.0 + rows as f32 * (row + DEVICE_GAP) - DEVICE_GAP).min(OPEN_SIZE.1)
+        }
         Tab::Settings => OPEN_SIZE.1,
     }
 }
@@ -342,5 +356,22 @@ mod tests {
         assert!(one < calendar_height(None, Some(&[false, false])), "one event leaves no room for a second");
         assert!(one < calendar_height(Some(5), Some(&[false])));
         assert_eq!(calendar_height(Some(6), Some(&[true; 5])), OPEN_SIZE.1);
+    }
+}
+
+#[cfg(test)]
+mod device_height_tests {
+    use super::*;
+    use crate::state::Tab;
+
+    #[test]
+    fn the_devices_tab_fits_its_list_and_stops_at_the_open_size() {
+        let h = |n| open_height(Tab::Devices, n);
+        assert_eq!(h(1), 38.0 + 16.0 + DEVICE_ROW_H);
+        assert!(h(1) < h(2) && h(2) < h(3));
+        // two columns from four on
+        assert_eq!(h(5), h(6));
+        assert!(h(4) < h(5));
+        assert_eq!(h(12), OPEN_SIZE.1);
     }
 }

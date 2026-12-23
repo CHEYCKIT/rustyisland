@@ -121,6 +121,9 @@ pub struct Settings {
     pub idle_notch: IdleNotch,
     /// The widgets the idle notch shows side by side (Date + Time + Battery, ...). Empty: falls back to `idle_notch`.
     pub idle_widgets: Vec<IdleNotch>,
+    /// The island's own sound for a new notification (#27), for those who turn Windows' banners off. Off by default:
+    /// with banners on, Windows already plays one.
+    pub notification_sound: bool,
     /// The Timer tab's current view (Timer, Stopwatch, Clock or Focus).
     pub timer_view: TimerView,
     /// Clipboard entries as one-line rows or as cards.
@@ -168,6 +171,7 @@ impl Default for Settings {
             music_blur: true,
             idle_notch: IdleNotch::Empty,
             idle_widgets: Vec::new(),
+            notification_sound: false,
             timer_view: TimerView::Timer,
             clip_layout: ClipLayout::List,
             music_pause_others: false,

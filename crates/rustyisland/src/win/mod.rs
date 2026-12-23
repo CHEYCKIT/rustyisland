@@ -12,6 +12,7 @@ pub mod log;
 pub mod media;
 pub mod osd;
 pub mod owner;
+pub mod sound;
 pub mod startup;
 pub mod sysinfo;
 pub mod toastdb;
@@ -35,6 +36,8 @@ pub enum Event {
         notif: Notif,
         icon: Option<std::sync::Arc<image::Raw>>,
         peek: bool,
+        /// The toast asked for no sound.
+        silent: bool,
     },
     /// The speakers' volume (0 to 1), mute state, and whether an external change triggered it (for OSD).
     Volume {

@@ -11,6 +11,8 @@ pub struct ToastXml {
     pub site: Option<String>,
     /// The notification's own picture, when it is a file on this PC.
     pub icon_file: Option<String>,
+    /// The app asked for no sound, usually because it plays one of its own.
+    pub silent: bool,
 }
 
 impl ToastXml {
@@ -50,6 +52,8 @@ pub fn parse(xml: &str) -> ToastXml {
             } else {
                 toast.texts.push(text);
             }
+        } else if name == "audio" {
+            toast.silent = matches!(web::attribute(tag, "silent"), Some("true" | "1"));
         } else if name == "image" {
             // the app's logo slot; Gecko browsers' older template has no placement, and the hero and inline
             // pictures are not icons
@@ -147,6 +151,13 @@ fn percent_decode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_silent_notification_says_so() {
+        assert!(parse(r#"<toast><audio silent="true"/></toast>"#).silent);
+        assert!(!parse(r#"<toast><audio src="ms-winsoundevent:Notification.Default"/></toast>"#).silent);
+        assert!(!parse("<toast/>").silent);
+    }
 
     // both as found in a real notification database, the user's folder renamed
     const ZEN: &str = r#"<toast launch="program&#xA;zen&#xA;{&quot;origin&quot;:&quot;https://www.bennish.net&quot;}"><visual><binding template="ToastImageAndText04"><image id="1" src="file:///C:/Users/me/AppData/Local/Temp/notificationimages/5647.png"/><text id="1">Notification #3</text><text id="2">This is the text body of the notification.   Pretty cool, huh?</text><text id="3" placement="attribution">via www.bennish.net</text></binding></visual></toast>"#;
