@@ -54,6 +54,44 @@ fn load() -> Option<Sqlite> {
     }
 }
 
+static SQLITE: std::sync::OnceLock<Option<Sqlite>> = std::sync::OnceLock::new();
+
+fn database_path() -> Option<CString> {
+    let path = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"Microsoft\Windows\Notifications\wpndatabase.db");
+    CString::new(path.to_str()?).ok()
+}
+
+/// A change hint for unpackaged installations where NotificationChanged fails.
+/// Never inspect payloads here or mistake a busy/partial query for an empty list.
+pub fn toast_ids() -> Option<Vec<i64>> {
+    let sql = SQLITE.get_or_init(load).as_ref()?;
+    let path = database_path()?;
+    unsafe {
+        let mut db = std::ptr::null_mut();
+        let mut row = std::ptr::null_mut();
+        let mut result = None;
+        let query = c"SELECT Id FROM Notification WHERE Type = 'toast' ORDER BY Id";
+        if (sql.open)(path.as_ptr(), &mut db, READONLY, std::ptr::null()) == 0
+            && (sql.prepare)(db, query.as_ptr(), -1, &mut row, std::ptr::null_mut()) == 0
+        {
+            let mut ids = Vec::new();
+            loop {
+                match (sql.step)(row) {
+                    ROW => ids.push((sql.int)(row, 0)),
+                    101 => { // SQLITE_DONE
+                        result = Some(ids);
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            (sql.finalize)(row);
+        }
+        (sql.close)(db);
+        result
+    }
+}
+
 /// The stored XML of the notification with this title and text, preferring the one with the listener's id.
 pub fn find(id: u32, title: &str, body: &str) -> Option<ToastXml> {
     look(id, title, body).or_else(|| {
@@ -65,14 +103,12 @@ pub fn find(id: u32, title: &str, body: &str) -> Option<ToastXml> {
 
 /// One read of the database. A miss is logged with the step it stopped at, never with any text.
 fn look(id: u32, title: &str, body: &str) -> Option<ToastXml> {
-    static SQLITE: std::sync::OnceLock<Option<Sqlite>> = std::sync::OnceLock::new();
     let miss = |why: String| super::log::log(&format!("notification database: {why}"));
     let Some(sql) = SQLITE.get_or_init(load).as_ref() else {
         miss("winsqlite3.dll could not be loaded".into());
         return None;
     };
-    let path = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"Microsoft\Windows\Notifications\wpndatabase.db");
-    let path = CString::new(path.to_str()?).ok()?;
+    let path = database_path()?;
     let mut found = None;
     unsafe {
         let mut db = std::ptr::null_mut();
