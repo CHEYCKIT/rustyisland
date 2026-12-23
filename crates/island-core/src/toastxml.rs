@@ -26,6 +26,13 @@ impl ToastXml {
     }
 }
 
+/// Whether only the title is the same: tells a lookup that missed on the text from one that missed altogether.
+impl ToastXml {
+    pub fn has_title(&self, title: &str) -> bool {
+        self.texts.first().is_some_and(|t| t.split_whitespace().eq(title.split_whitespace()))
+    }
+}
+
 pub fn parse(xml: &str) -> ToastXml {
     let mut toast = ToastXml::default();
     let mut images: Vec<(bool, String)> = Vec::new();

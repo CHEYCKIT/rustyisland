@@ -56,35 +56,65 @@ fn load() -> Option<Sqlite> {
 
 /// The stored XML of the notification with this title and text, preferring the one with the listener's id.
 pub fn find(id: u32, title: &str, body: &str) -> Option<ToastXml> {
+    look(id, title, body).or_else(|| {
+        // Windows may save it a moment after announcing it
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        look(id, title, body)
+    })
+}
+
+/// One read of the database. A miss is logged with the step it stopped at, never with any text.
+fn look(id: u32, title: &str, body: &str) -> Option<ToastXml> {
     static SQLITE: std::sync::OnceLock<Option<Sqlite>> = std::sync::OnceLock::new();
-    let sql = SQLITE.get_or_init(load).as_ref()?;
+    let miss = |why: String| super::log::log(&format!("notification database: {why}"));
+    let Some(sql) = SQLITE.get_or_init(load).as_ref() else {
+        miss("winsqlite3.dll could not be loaded".into());
+        return None;
+    };
     let path = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"Microsoft\Windows\Notifications\wpndatabase.db");
     let path = CString::new(path.to_str()?).ok()?;
     let mut found = None;
     unsafe {
         let mut db = std::ptr::null_mut();
-        if (sql.open)(path.as_ptr(), &mut db, READONLY, std::ptr::null()) == 0 {
+        let opened = (sql.open)(path.as_ptr(), &mut db, READONLY, std::ptr::null());
+        if opened == 0 {
             (sql.busy_timeout)(db, 200);
             let mut row = std::ptr::null_mut();
             let query = c"SELECT Id, Payload FROM Notification WHERE Type = 'toast' ORDER BY Id DESC LIMIT 60";
-            if (sql.prepare)(db, query.as_ptr(), -1, &mut row, std::ptr::null_mut()) == 0 {
-                while (sql.step)(row) == ROW {
+            let prepared = (sql.prepare)(db, query.as_ptr(), -1, &mut row, std::ptr::null_mut());
+            if prepared == 0 {
+                let (mut rows, mut titles, mut ids) = (0, 0, 0);
+                let end = loop {
+                    let step = (sql.step)(row);
+                    if step != ROW {
+                        break step;
+                    }
+                    rows += 1;
                     let same_id = (sql.int)(row, 0) == i64::from(id);
+                    ids += i32::from(same_id);
                     let data = (sql.blob)(row, 1);
                     let len = (sql.bytes)(row, 1);
                     if data.is_null() || len <= 0 {
                         continue;
                     }
                     let xml = toastxml::parse(&String::from_utf8_lossy(std::slice::from_raw_parts(data, len as usize)));
+                    titles += i32::from(xml.has_title(title));
                     if xml.is(title, body) {
                         found = Some(xml);
                         if same_id {
-                            break;
+                            break ROW;
                         }
                     }
-                }
+                };
                 (sql.finalize)(row);
+                if found.is_none() {
+                    miss(format!("no match in {rows} rows (end {end}, same id {ids}, same title {titles})"));
+                }
+            } else {
+                miss(format!("query failed ({prepared})"));
             }
+        } else {
+            miss(format!("open failed ({opened})"));
         }
         // a handle is returned even when opening fails
         (sql.close)(db);
