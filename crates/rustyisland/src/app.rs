@@ -494,8 +494,13 @@ fn reconcile(
     owner_pid: Option<u32>,
     wins: &Rc<RefCell<Vec<AnyWindowHandle>>>,
 ) {
-    // A missing or half-written settings file keeps the windows already open rather than flapping.
-    let Some(s) = read_settings() else { return };
+    // A missing or half-written settings file keeps the windows already open rather than flapping. With none open
+    // yet there is nothing to keep: a first run has no file, and load_settings is what writes it (#22).
+    let s = match read_settings() {
+        Some(s) => s,
+        None if wins.borrow().is_empty() => load_settings(),
+        None => return,
+    };
     let displays = app.displays();
     let primary_id = app.primary_display().map(|d| d.id());
 
@@ -1102,6 +1107,7 @@ impl IslandView {
                         key[4],
                         key[5],
                         key[6],
+                        key[7],
                     );
                 })
                 .detach();
@@ -1420,7 +1426,11 @@ impl IslandView {
                         self.mini = Anim::new(0.0, Spring::SNAP);
                         self.osd_anim = Anim::new(0.0, Spring::SNAP);
                     }
-                    if was_fs && !self.island.hidden_by_fullscreen() && self.island.visible() {
+                    // also when the island is held over a full-screen program that just took the foreground back (#24)
+                    if (was_fs || cover == Cover::FullScreen)
+                        && !self.island.hidden_by_fullscreen()
+                        && self.island.visible()
+                    {
                         if let Some(h) = self.hwnd {
                             win::window::force_topmost(h);
                         }
@@ -1847,7 +1857,19 @@ impl IslandView {
         let y0 = ((r.y * scale).round() as i32).clamp(0, max_h);
         let x1 = ((r.right() * scale).round() as i32).clamp(x0, max_w);
         let y1 = ((r.bottom() * scale).round() as i32).clamp(y0, max_h);
-        Some((h, [x0, y0, x1, y1, rt, rb, ear_px, 1]))
+        Some((h, [x0, y0, x1, y1, rt, rb, ear_px, self.region_soft(now)]))
+    }
+
+    /// The region's slack past the drawn shape. None while the cover wash is up: it is a plain rectangle that only
+    /// the region gives its shape.
+    fn region_soft(&self, now: f64) -> i32 {
+        let p = self.open.value(now) as f32;
+        let alpha = ((p - 0.45) / 0.45).clamp(0.0, 1.0) * self.blur_anim.value(now).clamp(0.0, 1.0) as f32;
+        let wash = p > 0.5
+            && self.island.tab() == Tab::Music
+            && alpha > 0.005
+            && self.current_row().is_some_and(|r| r.blur.is_some());
+        if wash { 0 } else { 1 }
     }
 
     fn on_screen(l: &Layout, r: RectF) -> RectF {
@@ -2122,6 +2144,52 @@ impl IslandView {
             .size(px(size))
             .flex_none()
             .text_color(rgb(color))
+    }
+
+    /// The notch's outline filled with one color, anti-aliased: the body with its corner radii and, when `ear` is
+    /// not zero, the two concave shoulders in the `ear` px on each side of it.
+    fn silhouette(color: Rgba, ear: f32, top: f32, bottom: f32) -> impl IntoElement {
+        canvas(
+            |_, _, _| {},
+            move |b, _, window, _| {
+                // how far along a tangent a Bezier's control point sits to draw a quarter circle
+                const K: f32 = 0.5523;
+                let x0 = f32::from(b.origin.x) + ear;
+                let x1 = f32::from(b.origin.x) + f32::from(b.size.width) - ear;
+                let y0 = f32::from(b.origin.y);
+                let y1 = y0 + f32::from(b.size.height);
+                let (t, u, e) = (top, bottom, ear);
+                let at = |x: f32, y: f32| point(px(x), px(y));
+                let mut pb = PathBuilder::fill();
+                pb.move_to(at(x0 + t - e, y0));
+                if e > 0.0 {
+                    pb.line_to(at(x1 + e, y0));
+                    pb.cubic_bezier_to(at(x1, y0 + e), at(x1 + e - e * K, y0), at(x1, y0 + e - e * K));
+                } else {
+                    pb.line_to(at(x1 - t, y0));
+                    pb.cubic_bezier_to(at(x1, y0 + t), at(x1 - t + t * K, y0), at(x1, y0 + t - t * K));
+                }
+                pb.line_to(at(x1, y1 - u));
+                pb.cubic_bezier_to(at(x1 - u, y1), at(x1, y1 - u + u * K), at(x1 - u + u * K, y1));
+                pb.line_to(at(x0 + u, y1));
+                pb.cubic_bezier_to(at(x0, y1 - u), at(x0 + u - u * K, y1), at(x0, y1 - u + u * K));
+                if e > 0.0 {
+                    pb.line_to(at(x0, y0 + e));
+                    pb.cubic_bezier_to(at(x0 - e, y0), at(x0, y0 + e - e * K), at(x0 - e + e * K, y0));
+                } else {
+                    pb.line_to(at(x0, y0 + t));
+                    pb.cubic_bezier_to(at(x0 + t, y0), at(x0, y0 + t - t * K), at(x0 + t - t * K, y0));
+                }
+                pb.close();
+                if let Ok(path) = pb.build() {
+                    window.paint_path(path, color);
+                }
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
     }
 
     /// Solid filled geometric transport glyph matching the reference player 1-to-1.
@@ -5655,12 +5723,13 @@ impl Render for IslandView {
         if let Some(h) = self.hwnd {
             let max_w = (l.window.w * scale).round() as i32;
             let max_h = (l.window.h * scale).round() as i32;
-            // Exactly the shape, no spare pixel: a spare one is a dark line around (and under) the rim.
+            // The shape itself; set_region adds the slack that keeps the drawn edge smooth.
             let x0 = ((r.x * scale).round() as i32).clamp(0, max_w);
             let y0 = ((r.y * scale).round() as i32).clamp(0, max_h);
             let x1 = ((r.right() * scale).round() as i32).clamp(x0, max_w);
             let y1 = ((r.bottom() * scale).round() as i32).clamp(y0, max_h);
-            let key = [x0, y0, x1, y1, rt, rb, ear_px, 1];
+            let soft = self.region_soft(now);
+            let key = [x0, y0, x1, y1, rt, rb, ear_px, soft];
             if key != self.region {
                 self.region = key;
                 let hwnd_val = h.0 as isize;
@@ -5675,6 +5744,7 @@ impl Render for IslandView {
                         rt,
                         rb,
                         ear_px,
+                        soft,
                     );
                 })
                 .detach();
@@ -5784,8 +5854,8 @@ impl Render for IslandView {
         }
 
         // One background for the whole silhouette — body, ears and corner tabs alike — so the theme
-        // tint and the music wash can never seam between separately painted pieces. The window region
-        // already clips this layer to the exact shape, bites included.
+        // tint and the music wash can never seam between separately painted pieces. The tint is painted as the
+        // silhouette itself, anti-aliased; the wash is a rectangle, which the window region clips.
         let ear_pad = if ear > 0.5 && rt == 0 { ear } else { 0.0 };
         let mut bg = div()
             .absolute()
@@ -5793,11 +5863,12 @@ impl Render for IslandView {
             .top(px(r.y))
             .w(px(r.w + ear_pad * 2.0))
             .h(px(r.h))
-            .bg(if has_music_blur && blur_alpha >= 0.99 {
-                rgba(0x0b0b0eff)
-            } else {
-                base_bg
-            });
+            .child(Self::silhouette(
+                if has_music_blur && blur_alpha >= 0.99 { rgba(0x0b0b0eff) } else { base_bg },
+                ear_pad,
+                if rt == 0 { 0.0 } else { top },
+                bottom,
+            ));
         if p > 0.5 && self.island.tab() == Tab::Music && blur_alpha > 0.005 {
             if let Some(wash) = self.music_wash(blur_alpha) {
                 bg = bg.child(wash);

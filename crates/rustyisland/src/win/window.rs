@@ -191,7 +191,13 @@ pub fn cover_at(x: i32, y: i32, own: HWND) -> Option<(HWND, String, bool)> {
 /// Clips the window to the island's exact rounded shape (physical px, client coordinates).
 /// When `ear > 0 && top == 0`, adds outward-flared concave top-left & top-right notch ears.
 /// Uses `bRedraw = false` so setting the region never forces synchronous GDI repaints while animating or typing.
-pub fn set_region(hwnd: HWND, x0: i32, y0: i32, x1: i32, y1: i32, top: i32, bottom: i32, ear: i32) {
+pub fn set_region(hwnd: HWND, x0: i32, y0: i32, x1: i32, y1: i32, top: i32, bottom: i32, ear: i32, soft: i32) {
+    // A region is one bit per pixel. `soft` px of slack outside the shape leaves the anti-aliased edge that the glass
+    // and the tint draw, so the region no longer cuts it into stairs (#23).
+    let (x0, x1, y1) = (x0 - soft, x1 + soft, y1 + soft);
+    let y0 = if top > 0 { y0 - soft } else { y0 };
+    let grow = |r: i32| if r > 0 { r + soft } else { 0 };
+    let (top, bottom) = (grow(top), grow(bottom));
     unsafe {
         let w = (x1 - x0).max(1);
         let h = (y1 - y0).max(1);
@@ -214,15 +220,18 @@ pub fn set_region(hwnd: HWND, x0: i32, y0: i32, x1: i32, y1: i32, top: i32, bott
         let _ = CombineRgn(Some(upper), Some(upper), Some(lower), RGN_OR);
         let _ = DeleteObject(lower.into());
         if ear > 0 && top == 0 {
-            let ear_l = CreateRectRgn(x0 - ear, y0, x0 + 1, y0 + ear);
-            let cut_l = CreateEllipticRgn(x0 - 2 * ear, y0, x0, y0 + 2 * ear);
+            // the body's edges before the slack, which the curves hang from
+            let (bx0, bx1) = (x0 + soft, x1 - soft);
+            let bite = ear - soft;
+            let ear_l = CreateRectRgn(bx0 - ear - soft, y0, bx0 + 1, y0 + ear + soft);
+            let cut_l = CreateEllipticRgn(bx0 - ear - bite, y0 + soft, bx0 - ear + bite, y0 + ear + bite);
             let _ = CombineRgn(Some(ear_l), Some(ear_l), Some(cut_l), RGN_DIFF);
             let _ = DeleteObject(cut_l.into());
             let _ = CombineRgn(Some(upper), Some(upper), Some(ear_l), RGN_OR);
             let _ = DeleteObject(ear_l.into());
 
-            let ear_r = CreateRectRgn(x1 - 1, y0, x1 + ear, y0 + ear);
-            let cut_r = CreateEllipticRgn(x1, y0, x1 + 2 * ear, y0 + 2 * ear);
+            let ear_r = CreateRectRgn(bx1 - 1, y0, bx1 + ear + soft, y0 + ear + soft);
+            let cut_r = CreateEllipticRgn(bx1 + ear - bite, y0 + soft, bx1 + ear + bite, y0 + ear + bite);
             let _ = CombineRgn(Some(ear_r), Some(ear_r), Some(cut_r), RGN_DIFF);
             let _ = DeleteObject(cut_r.into());
             let _ = CombineRgn(Some(upper), Some(upper), Some(ear_r), RGN_OR);

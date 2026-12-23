@@ -67,6 +67,9 @@ pub struct Island {
     mode: Mode,
     tab: Tab,
     fullscreen: bool,
+    /// A full-screen program took the foreground back while the pointer was on the island: it stays until the
+    /// pointer leaves. Over a game, clicking the island closes the Start menu that let you reach it (#24).
+    held: bool,
     maximized: bool,
     pinned: bool,
     pointer_inside: bool,
@@ -84,6 +87,7 @@ impl Island {
             mode: Mode::Closed,
             tab: Tab::Music,
             fullscreen: false,
+            held: false,
             maximized: false,
             pinned: false,
             pointer_inside: false,
@@ -108,7 +112,7 @@ impl Island {
 
     /// Hidden specifically by a full-screen program (the user's switch).
     pub fn hidden_by_fullscreen(&self) -> bool {
-        self.fullscreen && self.timing.hide_on_fullscreen
+        self.fullscreen && !self.held && self.timing.hide_on_fullscreen
     }
 
     /// Hidden solely by a maximized window (and not by a full-screen program).
@@ -168,6 +172,7 @@ impl Island {
                 self.tick(now);
             }
         } else {
+            self.held = false;
             self.revealed = false;
             self.hover_since = None;
             if self.mode == Mode::Open && !self.pinned && self.visible() {
@@ -258,6 +263,7 @@ impl Island {
         if self.fullscreen == on {
             return;
         }
+        self.held = on && !self.pinned && self.pointer_inside && self.visible();
         self.fullscreen = on;
         if self.hidden() && !self.pinned {
             self.revealed = false;
@@ -377,6 +383,28 @@ mod tests {
         i.tick(10.18);
         assert_eq!(i.mode(), Mode::Open);
         assert_eq!(i.next_deadline(), None);
+    }
+
+    #[test]
+    fn full_screen_coming_back_under_the_pointer_waits_for_it_to_leave() {
+        let mut i = island();
+        i.click(0.0);
+        i.pointer(0.0, true);
+        i.fullscreen(true);
+        assert_eq!(i.mode(), Mode::Open, "clicking over a game must not hide the island");
+        assert!(i.visible());
+        i.pointer(1.0, false);
+        assert_eq!(i.mode(), Mode::Closed);
+        assert!(!i.visible());
+    }
+
+    #[test]
+    fn full_screen_with_the_pointer_elsewhere_hides_at_once() {
+        let mut i = island();
+        i.click(0.0);
+        i.fullscreen(true);
+        assert_eq!(i.mode(), Mode::Closed);
+        assert!(!i.visible());
     }
 
     #[test]

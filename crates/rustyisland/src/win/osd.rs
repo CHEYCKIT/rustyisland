@@ -115,6 +115,6 @@ pub fn shutdown() {
     let t = THREAD.lock().unwrap().take();
     if let Some(t) = t {
         let _ = t.join();
+        log("osd watchdog stopped");
     }
-    log("osd watchdog stopped");
 }
