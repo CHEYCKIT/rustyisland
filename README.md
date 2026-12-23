@@ -51,7 +51,8 @@ The Devices tab shows the battery levels Windows knows about, mostly Bluetooth m
 
 - The clipboard history (text and images) lives in memory. It is written to disk (`clipboard.json` and `clips/`) only if you turn on **Keep clipboard history**.
 - Copies that password managers mark as sensitive (Windows' "exclude from history" formats) are never recorded.
-- Nothing you copy, play or receive is sent anywhere. The one network request: for a website's notification, that website's icon is fetched from the site, or from wherever its page keeps the icon (no third-party icon service).
+- Nothing you copy, play or receive is sent anywhere.
+- For a website's notification, the island looks up the site and the icon your browser saved in Windows' own notification database on this PC (read-only). Only when there is no saved icon does it fetch one from that site, or from wherever its page keeps the icon (no third-party icon service).
 
 ## Settings
 

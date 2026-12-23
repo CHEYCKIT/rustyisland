@@ -22,6 +22,7 @@ pub mod settings;
 pub mod state;
 pub mod stopwatch;
 pub mod timer;
+pub mod toastxml;
 pub mod track_change;
 pub mod update;
 pub mod web;

@@ -14,6 +14,7 @@ pub mod osd;
 pub mod owner;
 pub mod startup;
 pub mod sysinfo;
+pub mod toastdb;
 pub mod toasts;
 pub mod update;
 pub mod volume;

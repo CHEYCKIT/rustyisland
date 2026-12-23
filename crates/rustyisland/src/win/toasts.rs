@@ -95,6 +95,16 @@ fn fetch_site_icon(host: &str) -> Option<Arc<Raw>> {
         .or_else(|| icon(&format!("https://{host}/favicon.ico")))
 }
 
+/// The icon file a notification names, if it is still there and a picture.
+fn saved_icon(path: &str) -> Option<Arc<Raw>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    let raw = image::decode(&std::fs::read(path).ok()?, 256)?;
+    image::has_visible_pixels(&raw).then(|| image::trim_icon(raw, 96))
+}
+
 /// Sends the toast on, with its website's icon when it has one: straight away if already known, else when it arrives.
 fn deliver(tx: &Tx, sites: &SiteIcons, host: Option<String>, notif: Notif, icon: Option<Arc<Raw>>, peek: bool) -> bool {
     let id = notif.id;
@@ -121,7 +131,8 @@ fn deliver(tx: &Tx, sites: &SiteIcons, host: Option<String>, notif: Notif, icon:
     true
 }
 
-fn convert(n: &UserNotification) -> Option<(Notif, String, String, Option<String>)> {
+/// A toast as the island shows it, with its app, and for a website's: the site, and the icon the browser saved.
+fn convert(n: &UserNotification) -> Option<(Notif, String, String, Option<String>, Option<Arc<Raw>>)> {
     let id = n.Id().ok()?;
     let (aumid, mut app) = match n.AppInfo() {
         Ok(info) => (
@@ -152,16 +163,27 @@ fn convert(n: &UserNotification) -> Option<(Notif, String, String, Option<String
     let mut lines = texts.into_iter();
     let title = lines.next().unwrap_or_else(|| app.clone());
     let body = lines.collect::<Vec<_>>().join("\n");
-    // A website's notification carries its address as a line: use it for the icon and leave it out of the text.
+    // A website's notification: Windows' stored copy has its address and the browser's icon file, for any browser.
+    // Without that, a browser on our list may still show the address as one of the lines.
+    let stored = super::toastdb::find(id, &title, &body).filter(|x| x.site.is_some());
     let browser = web::is_browser(&aumid, &app);
     let lines = body.lines().count();
-    let (host, body) = if browser { web::take_origin(&body, web::is_gecko(&aumid, &app)) } else { (None, body) };
-    if browser {
-        // shapes only, never the text: says whether Windows handed over the site's address at all
+    let (mut host, body) = if browser || stored.is_some() {
+        web::take_origin(&body, web::is_gecko(&aumid, &app))
+    } else {
+        (None, body)
+    };
+    let logo = stored.as_ref().and_then(|x| x.icon_file.as_deref()).and_then(saved_icon);
+    host = stored.as_ref().and_then(|x| x.site.clone()).or(host);
+    if browser || stored.is_some() {
+        // never the text: says where the site and the icon came from
         let site = host.as_deref().unwrap_or("none");
-        super::log::log(&format!("web notification from {app}: {lines} lines after the title, site {site}"));
+        let icon = if logo.is_some() { "saved by the browser" } else { "none saved" };
+        super::log::log(&format!("web notification from {app}: {lines} lines after the title, site {site}, icon {icon}"));
     }
-    Some((Notif { id, aumid: aumid.clone(), app: app.clone(), title, body, at: unix_now() }, aumid, app, host))
+    // the saved icon is shown: nothing to download
+    let host = if logo.is_some() { None } else { host };
+    Some((Notif { id, aumid: aumid.clone(), app: app.clone(), title, body, at: unix_now() }, aumid, app, host, logo))
 }
 
 pub fn spawn(tx: Tx) -> mpsc::Sender<ToastCmd> {
@@ -253,8 +275,8 @@ pub fn spawn(tx: Tx) -> mpsc::Sender<ToastCmd> {
                     // Seed up to the latest 10 existing notifications quietly without peeking.
                     let start = items.len().saturating_sub(10);
                     for n in &items[start..] {
-                        if let Some((notif, aumid, display, host)) = convert(n) {
-                            let icon = resolve_logo(n, &aumid, &display, &mut icon_cache);
+                        if let Some((notif, aumid, display, host, logo)) = convert(n) {
+                            let icon = logo.or_else(|| resolve_logo(n, &aumid, &display, &mut icon_cache));
                             if !deliver(&tx, &sites, host, notif, icon, false) {
                                 if let Some(t) = token {
                                     let _ = listener.RemoveNotificationChanged(t);
@@ -267,8 +289,8 @@ pub fn spawn(tx: Tx) -> mpsc::Sender<ToastCmd> {
                     for n in &items {
                         let Ok(id) = n.Id() else { continue };
                         if !known.contains(&id) {
-                            if let Some((notif, aumid, display, host)) = convert(n) {
-                                let icon = resolve_logo(n, &aumid, &display, &mut icon_cache);
+                            if let Some((notif, aumid, display, host, logo)) = convert(n) {
+                                let icon = logo.or_else(|| resolve_logo(n, &aumid, &display, &mut icon_cache));
                                 if !deliver(&tx, &sites, host, notif, icon, true) {
                                     if let Some(t) = token {
                                         let _ = listener.RemoveNotificationChanged(t);

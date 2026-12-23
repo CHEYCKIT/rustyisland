@@ -49,6 +49,11 @@ pub fn take_origin(body: &str, gecko: bool) -> (Option<String>, String) {
     (Some(host), rest.join("\n"))
 }
 
+/// The site an attribution line names, whatever words the browser puts around it.
+pub fn site_of_attribution(line: &str) -> Option<String> {
+    origin_line(line).or_else(|| host_in_phrase(line))
+}
+
 /// The only address in a phrase of up to three words.
 fn host_in_phrase(line: &str) -> Option<String> {
     let words: Vec<&str> = line.split_whitespace().collect();
@@ -103,7 +108,7 @@ pub fn icon_links(html: &str, host: &str) -> Vec<String> {
 }
 
 /// The value of one attribute of a tag, quoted or not.
-fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+pub(crate) fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     let lower = tag.to_ascii_lowercase();
     let mut from = 0;
     while let Some(i) = lower[from..].find(name) {
