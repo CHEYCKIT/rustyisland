@@ -1,10 +1,23 @@
 //! Website notifications arrive under the browser's name, with the site's address as one of the text lines.
 
-const BROWSERS: [&str; 8] = ["chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc", "zen"];
+const CHROMIUM: [&str; 7] = ["chrome", "msedge", "edge", "brave", "opera", "vivaldi", "arc"];
+/// Firefox and the browsers built on it.
+const GECKO: [&str; 5] = ["firefox", "zen", "librewolf", "waterfox", "floorp"];
+
+fn words(app_id: &str, display: &str) -> Vec<String> {
+    let all = format!("{app_id} {display}").to_ascii_lowercase();
+    all.split(|c: char| !c.is_ascii_alphanumeric()).map(str::to_string).collect()
+}
 
 pub fn is_browser(app_id: &str, display: &str) -> bool {
-    let words = format!("{app_id} {display}").to_ascii_lowercase();
-    words.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| BROWSERS.contains(&w) || w == "edge")
+    is_gecko(app_id, display) || words(app_id, display).iter().any(|w| CHROMIUM.contains(&w.as_str()))
+}
+
+pub fn is_gecko(app_id: &str, display: &str) -> bool {
+    let words = words(app_id, display);
+    let has = |name: &str| words.iter().any(|w| w == name);
+    // "mullvad" alone is also the VPN's app
+    words.iter().any(|w| GECKO.contains(&w.as_str())) || (has("mullvad") && has("browser"))
 }
 
 /// The host, when a line is nothing but a web address ("web.whatsapp.com", "https://github.com/").
@@ -20,19 +33,31 @@ pub fn host_of(line: &str) -> Option<String> {
 }
 
 /// Splits the site's line out of a notification's body: `(host, body without that line)`.
-pub fn take_origin(body: &str) -> (Option<String>, String) {
-    let mut host = None;
-    let rest: Vec<&str> = body
-        .lines()
-        .filter(|l| match (host.is_none(), origin_line(l)) {
-            (true, Some(h)) => {
-                host = Some(h);
-                false
-            }
-            _ => true,
-        })
-        .collect();
-    (host, rest.join("\n"))
+pub fn take_origin(body: &str, gecko: bool) -> (Option<String>, String) {
+    let lines: Vec<&str> = body.lines().collect();
+    let found = lines
+        .iter()
+        .enumerate()
+        .find_map(|(i, l)| Some((i, origin_line(l)?)))
+        // Gecko browsers end with the address inside a short phrase of their own language ("via x.org", "x.org より")
+        .or_else(|| {
+            let last = lines.len().checked_sub(1).filter(|_| gecko)?;
+            Some((last, host_in_phrase(lines[last])?))
+        });
+    let Some((at, host)) = found else { return (None, body.to_string()) };
+    let rest: Vec<&str> = lines.iter().enumerate().filter(|(i, _)| *i != at).map(|(_, l)| *l).collect();
+    (Some(host), rest.join("\n"))
+}
+
+/// The only address in a phrase of up to three words.
+fn host_in_phrase(line: &str) -> Option<String> {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    if words.len() > 3 {
+        return None;
+    }
+    let mut hosts = words.iter().filter_map(|w| host_of(w));
+    let host = hosts.next()?;
+    hosts.next().is_none().then_some(host)
 }
 
 /// The site of an origin line: a bare address, or one that the browser introduces ("via web.whatsapp.com").
@@ -110,8 +135,20 @@ mod tests {
 
     #[test]
     fn an_introduced_address_is_the_origin_too_but_a_sentence_is_not() {
-        assert_eq!(take_origin("via web.whatsapp.com\nHi"), (Some("web.whatsapp.com".into()), "Hi".into()));
-        assert_eq!(take_origin("Visit github.com").0, None);
+        assert_eq!(take_origin("via web.whatsapp.com\nHi", false), (Some("web.whatsapp.com".into()), "Hi".into()));
+        assert_eq!(take_origin("Visit github.com", false).0, None);
+    }
+
+    #[test]
+    fn gecko_browsers_and_their_attribution_in_any_language() {
+        assert!(is_browser("308046B0AF4A39CB", "Firefox") && is_gecko("308046B0AF4A39CB", "Firefox"));
+        assert!(is_gecko("x", "LibreWolf") && is_gecko("x", "Waterfox") && is_gecko("x", "Mullvad Browser"));
+        assert!(!is_gecko("MullvadVPN", "Mullvad VPN") && !is_gecko("Chrome", "Google Chrome"));
+        assert_eq!(take_origin("Hi\nvon web.whatsapp.com", true), (Some("web.whatsapp.com".into()), "Hi".into()));
+        assert_eq!(take_origin("Hi\nexample.org より", true).0, Some("example.org".into()));
+        assert_eq!(take_origin("Hi\nvon web.whatsapp.com", false).0, None);
+        assert_eq!(take_origin("see github.com today maybe", true).0, None);
+        assert_eq!(take_origin("von example.org\nHi", true).0, None, "only the last line");
     }
 
     #[test]
@@ -138,9 +175,9 @@ mod tests {
 
     #[test]
     fn a_line_that_is_only_an_address_is_the_origin() {
-        assert_eq!(take_origin("web.whatsapp.com\nHello"), (Some("web.whatsapp.com".into()), "Hello".into()));
-        assert_eq!(take_origin("See you at 3.30").0, None);
-        assert_eq!(take_origin("e.g. this").0, None);
+        assert_eq!(take_origin("web.whatsapp.com\nHello", false), (Some("web.whatsapp.com".into()), "Hello".into()));
+        assert_eq!(take_origin("See you at 3.30", false).0, None);
+        assert_eq!(take_origin("e.g. this", false).0, None);
         assert_eq!(host_of("192.168.0.1"), None);
     }
 }

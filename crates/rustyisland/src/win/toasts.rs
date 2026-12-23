@@ -155,7 +155,7 @@ fn convert(n: &UserNotification) -> Option<(Notif, String, String, Option<String
     // A website's notification carries its address as a line: use it for the icon and leave it out of the text.
     let browser = web::is_browser(&aumid, &app);
     let lines = body.lines().count();
-    let (host, body) = if browser { web::take_origin(&body) } else { (None, body) };
+    let (host, body) = if browser { web::take_origin(&body, web::is_gecko(&aumid, &app)) } else { (None, body) };
     if browser {
         // shapes only, never the text: says whether Windows handed over the site's address at all
         let site = host.as_deref().unwrap_or("none");
