@@ -5,7 +5,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::Instant;
+
+mod schedule;
+use schedule::Schedule;
 
 use island_core::notifications::Notif;
 use island_core::web;
@@ -219,13 +222,15 @@ pub fn spawn(tx: Tx) -> mpsc::Sender<ToastCmd> {
                 let _ = wake_tx.send(ToastCmd::Refresh);
                 Ok(())
             }))
+            .inspect_err(|e| super::log::log(&format!("NotificationChanged unavailable ({e}), checking toast IDs")))
             .ok();
+        let mut schedule = Schedule::new(token.is_some(), Instant::now());
         let mut known: HashSet<u32> = HashSet::new();
         let mut icon_cache: HashMap<String, Option<Arc<Raw>>> = HashMap::new();
         let sites = SiteIcons::default();
         let mut first = true;
         loop {
-            let mut should_read = first;
+            let mut refresh = false;
             let mut handle = |cmd: ToastCmd| match cmd {
                 ToastCmd::Activate { id, aumid, app } => {
                     super::appicon::activate_notif_app(&aumid, &app);
@@ -237,29 +242,29 @@ pub fn spawn(tx: Tx) -> mpsc::Sender<ToastCmd> {
                     known.remove(&id);
                 }
                 ToastCmd::Refresh => {
-                    should_read = true;
+                    refresh = true;
                 }
             };
-            if !first {
-                match cmd_rx.recv_timeout(Duration::from_millis(400)) {
-                    Ok(cmd) => {
-                        handle(cmd);
-                        while let Ok(more) = cmd_rx.try_recv() {
-                            handle(more);
-                        }
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        should_read = true;
-                    }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        if let Some(t) = token {
-                            let _ = listener.RemoveNotificationChanged(t);
-                        }
-                        return;
+            let received = match schedule.wait(Instant::now()) {
+                Some(timeout) => cmd_rx.recv_timeout(timeout),
+                None => cmd_rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+            };
+            match received {
+                Ok(cmd) => {
+                    handle(cmd);
+                    while let Ok(more) = cmd_rx.try_recv() {
+                        handle(more);
                     }
                 }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if let Some(t) = token {
+                        let _ = listener.RemoveNotificationChanged(t);
+                    }
+                    return;
+                }
             }
-            if !should_read {
+            if !schedule.due(Instant::now(), refresh, super::toastdb::toast_ids) {
                 continue;
             }
             if let Ok(list) = listener.GetNotificationsAsync(NotificationKinds::Toast).and_then(|o| o.join()) {
@@ -303,6 +308,9 @@ pub fn spawn(tx: Tx) -> mpsc::Sender<ToastCmd> {
                 }
                 known = now_ids;
                 first = false;
+                schedule.success(Instant::now());
+            } else {
+                schedule.failure(Instant::now());
             }
         }
     });
