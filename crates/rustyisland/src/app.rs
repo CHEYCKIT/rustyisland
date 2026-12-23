@@ -370,11 +370,7 @@ pub fn run() {
 
             // The watcher threads run once and broadcast to every island view (one per monitor in
             // "every monitor" mode). Each view also gets a private channel for its menu and cover.
-            let events = win::Tx::default();
-            // Watchers exit when a send finds no subscribers, but views only subscribe once their
-            // windows open — a fast watcher (volume) could fire before then and stay dead forever.
-            // Hold one subscription for the process lifetime so the bus never looks empty.
-            std::mem::forget(events.subscribe());
+            let events = win::Tx::new(win::kept);
             win::instance::listen(events.clone());
             win::clipboard::spawn(events.clone());
             let toast_cmd = win::toasts::spawn(events.clone());

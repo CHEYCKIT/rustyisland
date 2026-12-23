@@ -78,31 +78,18 @@ pub static CLIPBOARD_ON: AtomicBool = AtomicBool::new(true);
 pub static TOASTS_ON: AtomicBool = AtomicBool::new(true);
 pub static MUSIC_ON: AtomicBool = AtomicBool::new(true);
 
-/// Fans an event out to every island view (one per monitor in "every monitor" mode). Each view
-/// subscribes its own channel; dead subscribers are dropped on send. `send` returns false when
-/// nobody is listening anymore, which is how the watcher threads know to exit.
-#[derive(Clone, Default)]
-pub struct Tx {
-    subs: std::sync::Arc<std::sync::Mutex<Vec<std::sync::mpsc::Sender<Event>>>>,
-}
+/// Fans an event out to every island view (one per monitor in "every monitor" mode).
+pub type Tx = island_core::bus::Bus<Event>;
 
-impl Tx {
-    pub fn send(&self, ev: Event) -> bool {
-        let mut subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
-        let mut alive = false;
-        subs.retain(|s| {
-            let ok = s.send(ev.clone()).is_ok();
-            alive |= ok;
-            ok
-        });
-        alive
-    }
-
-    /// A channel that receives every event sent through this `Tx`.
-    pub fn subscribe(&self) -> std::sync::mpsc::Receiver<Event> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.subs.lock().unwrap_or_else(|e| e.into_inner()).push(tx);
-        rx
+/// The state a view opened later still needs; passing events (a toast, a copy, a menu) are not repeated.
+pub fn kept(ev: &Event) -> Option<Event> {
+    match ev {
+        // without the flag that shows the volume overlay
+        Event::Volume { level, muted, .. } => Some(Event::Volume { level: *level, muted: *muted, external: false }),
+        Event::SysInfo(_) | Event::Calendar { .. } | Event::ToastAccess(_) | Event::Devices(_) | Event::Media(_) => {
+            Some(ev.clone())
+        }
+        _ => None,
     }
 }
 
