@@ -451,6 +451,7 @@ fn open_island(
         focus: false,
         show: true,
         kind: WindowKind::PopUp,
+        display_id: Some(display.id()),
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,
@@ -478,6 +479,26 @@ fn open_island(
             None
         }
     }
+}
+
+/// Splits the open windows into the ones to keep (at most one per wanted display) and the ones to
+/// close (their display is gone/unwanted, or another window already covers it).
+fn keep_one_per_display<T: Copy>(
+    entries: Vec<(Option<DisplayId>, T)>,
+    desired: &[DisplayId],
+) -> (Vec<(Option<DisplayId>, T)>, Vec<T>) {
+    let mut keep: Vec<(Option<DisplayId>, T)> = Vec::new();
+    let mut close: Vec<T> = Vec::new();
+    for (disp, handle) in entries {
+        let wanted = disp.is_some_and(|id| desired.contains(&id));
+        let taken = disp.is_some_and(|id| keep.iter().any(|(d, _)| *d == Some(id)));
+        if wanted && !taken {
+            keep.push((disp, handle));
+        } else {
+            close.push(handle);
+        }
+    }
+    (keep, close)
 }
 
 /// Makes the open island windows match the Monitor setting and the connected displays:
@@ -522,14 +543,12 @@ fn reconcile(
             .collect(),
     };
 
-    // Close windows on displays that are gone or no longer wanted.
-    let mut keep: Vec<(Option<DisplayId>, AnyWindowHandle)> = Vec::new();
-    for (disp, h) in entries {
-        if disp.map(|id| desired.contains(&id)).unwrap_or(false) {
-            keep.push((disp, h));
-        } else {
-            let _ = app.update_window(h, |_, w, _| w.remove_window());
-        }
+    // Close windows on displays that are gone or no longer wanted, and any duplicate: at most one
+    // island per display. When a monitor is unplugged, Windows moves its window onto the remaining
+    // display; keeping every window whose display is wanted would stack two islands in one place.
+    let (mut keep, close) = keep_one_per_display(entries, &desired);
+    for h in close {
+        let _ = app.update_window(h, |_, w, _| w.remove_window());
     }
 
     // Open islands on wanted displays that have none.
@@ -604,6 +623,8 @@ struct IslandView {
     open: Anim,
     peek: Anim,
     mini: Anim,
+    /// Strip mode: 0 = thin resting strip, 1 = full closed island (tracks hover).
+    strip_anim: Anim,
     oh: Anim,
     animating: bool,
     last_clock_tick: f64,
@@ -616,6 +637,7 @@ struct IslandView {
     history: History,
     clip_view: ClipView,
     filter_page: bool,
+    filter_scroll: ScrollHandle,
     clip_images: HashMap<u64, (Vec<u8>, Arc<win::image::Raw>)>,
     search: String,
     searching: bool,
@@ -633,6 +655,7 @@ struct IslandView {
     last_update_check: f64,
     last_topmost: f64,
     last_region: f64,
+    last_any_shown: bool,
     /// The foreign window last seen over the island at the pointer (dead-zone diagnosis).
     cover_hit: Option<isize>,
     media_cmd: Sender<Cmd>,
@@ -640,6 +663,10 @@ struct IslandView {
     rows: Vec<Row>,
     autopause: AutoPause,
     filter: AppFilter,
+    /// User-chosen player from the Music-tab switcher (`None` = Auto).
+    preferred_app: Option<String>,
+    /// Snapshot of app IDs shown in the currently open player switcher menu.
+    player_menu_apps: Vec<String>,
     toast_access: Option<bool>,
     imgs: HashMap<usize, (Arc<win::image::Raw>, Arc<RenderImage>)>,
     toast_icons: HashMap<u32, Arc<win::image::Raw>>,
@@ -883,6 +910,7 @@ impl IslandView {
         let k = layout.scale as f64;
         let owner = Self::owner_for(owner_pid, &settings);
         let blur_init = if settings.music_blur { 1.0 } else { 0.0 };
+        let strip_init = if settings.strip_mode { 0.0 } else { 1.0 };
         let mut this = IslandView {
             island,
             layout,
@@ -905,6 +933,7 @@ impl IslandView {
             open: Anim::new(0.0, Spring::CLOSE),
             peek: Anim::new(0.0, Spring::SNAP),
             mini: Anim::new(0.0, Spring::SNAP),
+            strip_anim: Anim::new(strip_init, Spring::SNAP),
             oh: Anim::new(
                 geometry::open_height(Tab::Music, 1) as f64 * k,
                 Spring::OPEN,
@@ -920,6 +949,7 @@ impl IslandView {
             history,
             clip_view: ClipView::All,
             filter_page: false,
+            filter_scroll: ScrollHandle::new(),
             clip_images,
             search: String::new(),
             searching: false,
@@ -934,12 +964,15 @@ impl IslandView {
             last_update_check: 0.0,
             last_topmost: 0.0,
             last_region: 0.0,
+            last_any_shown: false,
             cover_hit: None,
             media_cmd,
             toast_cmd,
             rows: Vec::new(),
             autopause: AutoPause::new(),
             filter: settings.music_app_filter(),
+            preferred_app: None,
+            player_menu_apps: Vec::new(),
             toast_access: None,
             imgs,
             toast_icons: HashMap::new(),
@@ -1087,13 +1120,47 @@ impl IslandView {
             }
         }
 
-        // Another topmost window (an OSD, a tooltip, another app's overlay) can land above the island and stay
-        // there — nothing tells us it happened, so while the island is on screen re-assert topmost twice a second.
-        // Not while our own context menu is up: it must stay above the island.
-        if self.island.visible() && !self.menu_open && now - self.last_topmost > 0.5 {
-            self.last_topmost = now;
+        // Re-assert topmost immediately whenever the island OR any transient reveal (song-change flash,
+        // OSD, timer done) becomes visible, and keep polling twice a second while on screen so the island
+        // never gets stuck behind another Always on Top window (e.g. Zed, Orchard, PowerToys).
+        let any_shown = self.island.visible()
+            || self.mini_flash_reveal(now)
+            || self.osd_reveal(now)
+            || self.timer_done_reveal(now);
+        if any_shown && !self.last_any_shown && !self.menu_open && self.settings.keep_on_top {
             if let Some(h) = self.hwnd {
                 win::window::force_topmost(h);
+                self.last_topmost = now;
+            }
+        }
+        self.last_any_shown = any_shown;
+        if any_shown && !self.menu_open && now - self.last_topmost > 0.5 {
+            self.last_topmost = now;
+            if let Some(h) = self.hwnd {
+                let player_raised = if self.settings.music_click_topmost {
+                    win::appicon::ensure_player_topmost(h)
+                } else {
+                    false
+                };
+                if self.settings.keep_on_top {
+                    if player_raised {
+                        win::window::force_topmost(h);
+                    } else {
+                        let l_now = self.live_layout(now);
+                        let sr = Self::on_screen(
+                            &l_now,
+                            geometry::shape(&l_now, self.open.value(now) as f32, self.peek.value(now) as f32),
+                        );
+                        let k_s = self.scale;
+                        let rect_px = [
+                            (sr.x * k_s).round() as i32,
+                            (sr.y * k_s).round() as i32,
+                            (sr.right() * k_s).round() as i32,
+                            (sr.bottom() * k_s).round() as i32,
+                        ];
+                        win::window::ensure_topmost(h, Some(rect_px));
+                    }
+                }
             }
         }
 
@@ -1230,6 +1297,11 @@ impl IslandView {
             self.mini.retarget(now, mini_to, Spring::SNAP);
             changed = true;
         }
+        let strip_to = if self.strip_rest() { 0.0 } else { 1.0 };
+        if self.strip_anim.target() != strip_to {
+            self.strip_anim.retarget(now, strip_to, Spring::SNAP);
+            changed = true;
+        }
         let osd_to = if self.osd_active(now) { 1.0 } else { 0.0 };
         if self.osd_anim.target() != osd_to {
             self.osd_anim.retarget(now, osd_to, Spring::SNAP);
@@ -1272,7 +1344,8 @@ impl IslandView {
             || self.drag_vol.is_some()
             || self.osd_active(now)
             || self.open.value(now) > 0.005
-            || self.peek.value(now) > 0.005;
+            || self.peek.value(now) > 0.005
+            || !self.strip_anim.done(now);
         Duration::from_millis(if busy { 8 } else { 32 })
     }
 
@@ -1363,6 +1436,11 @@ impl IslandView {
                         let was_osd = self.osd_active(now);
                         self.osd_kind = Some(OsdKind::Volume { muted });
                         self.osd_until = now + 2.2;
+                        if self.settings.keep_on_top {
+                            if let Some(h) = self.hwnd {
+                                win::window::force_topmost(h);
+                            }
+                        }
                         let target = if muted { 0.0 } else { level as f64 };
                         if was_osd {
                             self.osd_val.retarget(now, target, Spring::new(32.0, 1.0));
@@ -1376,6 +1454,11 @@ impl IslandView {
                         let was_osd = self.osd_active(now);
                         self.osd_kind = Some(OsdKind::Brightness);
                         self.osd_until = now + 2.2;
+                        if self.settings.keep_on_top {
+                            if let Some(h) = self.hwnd {
+                                win::window::force_topmost(h);
+                            }
+                        }
                         let target = level as f64;
                         if was_osd {
                             self.osd_val.retarget(now, target, Spring::new(32.0, 1.0));
@@ -1408,6 +1491,19 @@ impl IslandView {
                         Some(3) => cx.quit(),
                         _ => {}
                     }
+                }
+                Event::PlayerMenu(choice) => {
+                    self.menu_open = false;
+                    if let Some(cmd) = choice {
+                        if cmd == 1 {
+                            self.preferred_app = None;
+                            changed = true;
+                        } else if let Some(app) = self.player_menu_apps.get(cmd.saturating_sub(2) as usize) {
+                            self.preferred_app = Some(app.clone());
+                            changed = true;
+                        }
+                    }
+                    self.player_menu_apps.clear();
                 }
                 Event::ToastIcon { id, icon } => {
                     if self.feed.items().any(|x| x.id == id) {
@@ -1478,6 +1574,11 @@ impl IslandView {
                             }
                             if self.settings.mini_on_change && !self.island.hidden_by_fullscreen() {
                                 self.mini_flash = now + 6.0;
+                                if self.settings.keep_on_top {
+                                    if let Some(h) = self.hwnd {
+                                        win::window::force_topmost(h);
+                                    }
+                                }
                             }
                         } else if sig.is_none() {
                             self.mini_flash = 0.0;
@@ -1688,8 +1789,70 @@ impl IslandView {
 
     fn current_row(&self) -> Option<&Row> {
         let sessions = self.sessions();
-        let app = media::pick(&sessions, &self.filter)?.app.clone();
+        let app = media::pick_with_preferred(&sessions, &self.filter, self.preferred_app.as_deref())?.app.clone();
         self.rows.iter().find(|r| r.app == app)
+    }
+
+    fn toggle_current_player(&mut self) {
+        if let Some(row) = self.current_row() {
+            let app = row.app.clone();
+            let close = self.settings.closes_on_click(&app);
+            let topmost = self.settings.music_click_topmost;
+            let _ = self.media_cmd.send(Cmd::ToggleApp { app, close, topmost });
+        }
+    }
+
+    fn cycle_player(&mut self, cx: &mut Context<Self>) {
+        let allowed: Vec<String> = self
+            .rows
+            .iter()
+            .filter(|r| self.filter.allows(&r.app))
+            .map(|r| r.app.clone())
+            .collect();
+        if allowed.len() < 2 {
+            return;
+        }
+        let current = self.current_row().map(|r| r.app.clone());
+        let idx = current.and_then(|app| allowed.iter().position(|a| a.eq_ignore_ascii_case(&app)));
+        let next = idx.map_or(0, |i| (i + 1) % allowed.len());
+        if self.preferred_app.as_deref() != Some(allowed[next].as_str()) {
+            self.preferred_app = Some(allowed[next].clone());
+            cx.notify();
+        }
+    }
+
+    fn player_menu(&mut self, cx: &mut Context<Self>) {
+        if self.menu_open {
+            return;
+        }
+        self.menu_open = true;
+        let active_app = self.current_row().map(|r| r.app.clone());
+        let is_auto = self.preferred_app.is_none();
+        let mut items = Vec::new();
+        items.push((
+            1,
+            format!("{} {}", if is_auto { "✓" } else { "  " }, self.tr("Auto (latest playing)")),
+        ));
+        let mut apps = Vec::new();
+        let allowed: Vec<&Row> = self.rows.iter().filter(|r| self.filter.allows(&r.app)).collect();
+        if !allowed.is_empty() {
+            items.push((0, String::new()));
+            for row in allowed {
+                let id = 2 + apps.len() as u32;
+                let selected = !is_auto && active_app.as_deref() == Some(row.app.as_str());
+                let name = win::appicon::app_display_fallback(&row.app);
+                let mark = if selected { "✓" } else if row.playing { "▸" } else { "  " };
+                let suffix = if self.settings.closes_on_click(&row.app) { " [X]" } else { "" };
+                items.push((id, format!("{mark} {name}{suffix}")));
+                apps.push(row.app.clone());
+            }
+        }
+        self.player_menu_apps = apps;
+        let tx = self.ui_tx.clone();
+        win::window::popup_menu(items, move |choice| {
+            let _ = tx.send(Event::PlayerMenu(choice));
+        });
+        cx.notify();
     }
 
     fn upcoming_event(&self) -> Option<calendar::UpcomingEvent> {
@@ -1726,6 +1889,10 @@ impl IslandView {
         if self.island.hidden() {
             return self.mini_flash_reveal(now);
         }
+        if self.settings.strip_mode {
+            // Strip mode stays a thin strip while playing: the mini player only flashes in on a track change.
+            return self.settings.mini_on_change && now < self.mini_flash;
+        }
         r.playing || (self.settings.mini_on_change && now < self.mini_flash)
     }
 
@@ -1748,6 +1915,11 @@ impl IslandView {
             || now < self.timer_done_until
             || self.countdown().is_some()
             || self.upcoming_event().is_some()
+    }
+
+    /// Strip mode rests as a thin strip while the island is visible and the pointer is away.
+    fn strip_rest(&self) -> bool {
+        self.settings.strip_mode && !self.island.hidden() && !self.island.pointer_inside()
     }
 
     /// The running countdown the closed notch shows: the focus session first, else the timer.
@@ -1816,6 +1988,10 @@ impl IslandView {
                 l.mini = l.closed;
                 l.osd = l.closed;
             }
+        } else if strip && self.settings.strip_mode {
+            // Strip mode: blend between the resting thin strip and the full closed island; mini/OSD/peek still interpolate on top.
+            let v = self.strip_anim.value(now).clamp(0.0, 1.0) as f32;
+            l.closed = RectF::lerp(l.strip, l.closed, v);
         }
         let target_mini = if !self.music_mini_active(now)
             && now >= self.timer_done_until
@@ -1967,6 +2143,10 @@ impl IslandView {
         }
         if !self.settings.mini_on_change && before.mini_on_change {
             self.mini_flash = 0.0;
+        }
+        if self.settings.strip_mode != before.strip_mode {
+            let strip_to = if self.strip_rest() { 0.0 } else { 1.0 };
+            self.strip_anim.retarget(self.now(), strip_to, Spring::SNAP);
         }
         if (self.settings.style, self.settings.size_percent, self.settings.pill_gap)
             != (before.style, before.size_percent, before.pill_gap)
@@ -2952,31 +3132,84 @@ impl IslandView {
             })
             .child(icons)
             .when(show_palette, |d| {
+                let switcher_on = self.preferred_app.is_some();
+                let sw_bg = if on_dark_media {
+                    if switcher_on { 0xffffff28 } else { 0xffffff0e }
+                } else if switcher_on {
+                    self.pal.ctl
+                } else {
+                    self.pal.chip_off_bg
+                };
+                let sw_fg = if on_dark_media {
+                    if switcher_on { 0xf4f4f7 } else { 0xc8c8d2 }
+                } else if switcher_on {
+                    self.pal.text
+                } else {
+                    self.pal.dim
+                };
+                let sw_label = "⇄";
                 d.child(
                     div()
-                        .id("music-blur-toggle")
                         .absolute()
                         .right(px(0.0))
                         .top(px(0.0))
-                        .size(px(26.0 * k))
-                        .rounded(px(7.0 * k))
-                        .bg(rgba(pal_bg))
                         .flex()
+                        .flex_row()
                         .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(move |s| {
-                            s.bg(rgba(if on_dark_media {
-                                0xffffff32
-                            } else {
-                                0x00000022
-                            }))
-                        })
-                        .child(Self::icon(IconName::Palette.path(), 14.0 * k, pal_fg))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.edit(window, cx, |s| s.music_blur = !s.music_blur);
-                            cx.stop_propagation();
-                        })),
+                        .gap(px(4.0 * k))
+                        .child(
+                            div()
+                                .id("music-player-switch")
+                                .h(px(26.0 * k))
+                                .px(px(7.0 * k))
+                                .rounded(px(7.0 * k))
+                                .bg(rgba(sw_bg))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .text_size(px(11.5 * k))
+                                .text_color(rgb(sw_fg))
+                                .hover(move |s| {
+                                    s.bg(rgba(if on_dark_media {
+                                        0xffffff32
+                                    } else {
+                                        0x00000022
+                                    }))
+                                })
+                                .child(sw_label)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cycle_player(cx);
+                                    cx.stop_propagation();
+                                }))
+                                .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
+                                    this.player_menu(cx);
+                                    cx.stop_propagation();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("music-blur-toggle")
+                                .size(px(26.0 * k))
+                                .rounded(px(7.0 * k))
+                                .bg(rgba(pal_bg))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |s| {
+                                    s.bg(rgba(if on_dark_media {
+                                        0xffffff32
+                                    } else {
+                                        0x00000022
+                                    }))
+                                })
+                                .child(Self::icon(IconName::Palette.path(), 14.0 * k, pal_fg))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.edit(window, cx, |s| s.music_blur = !s.music_blur);
+                                    cx.stop_propagation();
+                                })),
+                        ),
                 )
             })
     }
@@ -3098,7 +3331,8 @@ impl IslandView {
                 .items_center()
                 .justify_center()
                 .text_color(rgb(self.pal.dim))
-                .child(self.tr("Nothing is playing"));
+                .child(self.tr("Nothing is playing"))
+                .into_any_element();
         };
         let pos = if row.playing {
             (row.position + self.row_at.elapsed().as_secs_f64()).min(if row.duration > 0.0 {
@@ -3261,7 +3495,13 @@ impl IslandView {
             .relative()
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
-                let _ = this.media_cmd.send(Cmd::Activate(activate_app.clone()));
+                let close = this.settings.closes_on_click(&activate_app);
+                let topmost = this.settings.music_click_topmost;
+                let _ = this.media_cmd.send(Cmd::ToggleApp {
+                    app: activate_app.clone(),
+                    close,
+                    topmost,
+                });
                 cx.stop_propagation();
             }))
             .child(
@@ -3319,10 +3559,16 @@ impl IslandView {
         let seek_h = if self.seek_hover.is_some() || self.drag_seek.is_some() { 5.5 * k } else { 4.0 * k };
 
         div()
+            .id("music-surface")
             .flex_1()
             .flex()
             .flex_col()
             .justify_between()
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_current_player();
+                cx.stop_propagation();
+            }))
             .child(
                 div()
                     .flex()
@@ -3443,6 +3689,9 @@ impl IslandView {
                                 }
                                 cx.stop_propagation();
                                 cx.notify();
+                            }))
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.stop_propagation();
                             })),
                     )
                     .child(
@@ -3522,6 +3771,9 @@ impl IslandView {
                                                     .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| {
                                                         this.drag_vol = None;
                                                         cx.notify();
+                                                    }))
+                                                    .on_click(cx.listener(|_, _, _, cx| {
+                                                        cx.stop_propagation();
                                                     })),
                                             )
                                             .when(self.drag_vol.is_some(), |d| {
@@ -3543,6 +3795,7 @@ impl IslandView {
                             .child(div().w(px(44.0 * k)).flex().justify_end().child(format!("-{}", media::clock((dur - shown_pos).max(0.0))))),
                     ),
             )
+            .into_any_element()
     }
 
     fn commit_seek(&mut self, app: &str) {
@@ -4393,11 +4646,25 @@ impl IslandView {
                 |s| s.hide_on_maximized = !s.hide_on_maximized,
             ))
             .child(self.toggle(
+                "t-strip",
+                self.tr("Strip mode"),
+                s.strip_mode,
+                cx,
+                |s| s.strip_mode = !s.strip_mode,
+            ))
+            .child(self.toggle(
                 "t-pause",
                 self.tr("Pause other players"),
                 s.music_pause_others,
                 cx,
                 |s| s.music_pause_others = !s.music_pause_others,
+            ))
+            .child(self.toggle(
+                "t-player-top",
+                self.tr("Open player on top"),
+                s.music_click_topmost,
+                cx,
+                |s| s.music_click_topmost = !s.music_click_topmost,
             ));
         let right = div()
             .flex_1()
@@ -4410,6 +4677,13 @@ impl IslandView {
                 s.mini_on_change,
                 cx,
                 |s| s.mini_on_change = !s.mini_on_change,
+            ))
+            .child(self.toggle(
+                "t-keep-top",
+                self.tr("Keep island on top"),
+                s.keep_on_top,
+                cx,
+                |s| s.keep_on_top = !s.keep_on_top,
             ))
             .child(self.toggle(
                 "t-keep",
@@ -4726,11 +5000,43 @@ impl IslandView {
                 },
             ));
         }
-        div()
-            .flex_1()
+        let mut close_apps: Vec<String> = s.music_close_apps.clone();
+        for name in &s.music_apps {
+            if !close_apps.iter().any(|e| media::names(e, name)) {
+                close_apps.push(name.clone());
+            }
+        }
+        for sess in self.sessions() {
+            if !close_apps.iter().any(|e| media::names(e, &sess.app)) {
+                close_apps.push(sess.app);
+            }
+        }
+        let mut close_chips = div().flex().flex_row().flex_wrap().gap(px(5.0 * k));
+        for (i, app_id) in close_apps.iter().enumerate() {
+            let is_close = s.closes_on_click(app_id);
+            let label_name = win::appicon::app_display_fallback(app_id);
+            let chip_label = format!(
+                "{}: {}",
+                label_name,
+                if is_close { self.tr("Close (X)") } else { self.tr("Minimize") }
+            );
+            let app_owned = app_id.clone();
+            close_chips = close_chips.child(self.chip_c(
+                ("f-close", i),
+                chip_label,
+                is_close,
+                cx,
+                move |t, w, cx| {
+                    let a = app_owned.clone();
+                    t.edit(w, cx, |s| s.toggle_close_app(&a));
+                },
+            ));
+        }
+        let page = div()
             .flex()
             .flex_col()
             .gap(px(8.0 * k))
+            .pb(px(6.0 * k))
             .child(
                 div()
                     .flex()
@@ -4750,6 +5056,26 @@ impl IslandView {
                             .child(self.tr("Music players")),
                     ),
             )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0 * k))
+                    .child(
+                        div()
+                            .text_size(px(10.5 * k))
+                            .text_color(rgb(p.text))
+                            .child(self.tr("Click action on Music tab")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0 * k))
+                            .text_color(rgb(p.dim))
+                            .child(self.tr("Highlighted apps receive WM_CLOSE (like clicking X); others are minimized.")),
+                    )
+                    .child(close_chips),
+            )
+            .child(div().h(px(1.0)).bg(rgba(p.sep)))
             .child(
                 div()
                     .flex()
@@ -4819,7 +5145,8 @@ impl IslandView {
             .child(self.chip("fdone", self.tr("Done"), false, cx, |t, _, cx| {
                 t.filter_page = false;
                 cx.notify();
-            }))
+            }));
+        self.scrolled("filter-scroll", &self.filter_scroll, page).into_any_element()
     }
 
     /// The whole month as a grid of days (a dot marks a day with events); a click selects the day.
@@ -6238,6 +6565,7 @@ impl Render for IslandView {
             || !(self.open.done(now)
                 && self.peek.done(now)
                 && self.mini.done(now)
+                && self.strip_anim.done(now)
                 && self.oh.done(now)
                 && self.play_anim.done(now)
                 && self.blur_anim.done(now)
@@ -6275,6 +6603,14 @@ impl Render for IslandView {
         let k = l.scale;
         let r = geometry::shape(&l, p, peek_v);
         let (top, bottom) = geometry::radii(&l, p, r);
+        // Strip mode: the thin resting strip draws no content; content fades in as the shape grows past it.
+        let strip_alpha = if self.settings.strip_mode {
+            let h = r.h / k.max(0.05);
+            let t = ((h - 8.0) / 20.0).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        } else {
+            1.0
+        };
         // The ears are drawn by us, outside the glass: over a translucent backdrop they get the same flat tint fill
         // instead of the glass's refraction, but the curve is part of the notch look on every backdrop.
         let ear = geometry::notch_ear(self.settings.style, k, r);
@@ -6347,7 +6683,7 @@ impl Render for IslandView {
             shape = shape.child(
                 div()
                     .size_full()
-                    .opacity(content_alpha)
+                    .opacity(content_alpha * strip_alpha)
                     .px(px(14.0 * k))
                     .pt(px(8.0 * k))
                     .pb(px(12.0 * k))
@@ -6365,7 +6701,7 @@ impl Render for IslandView {
                 shape = shape.child(
                     div()
                         .size_full()
-                        .opacity(peek_alpha)
+                        .opacity(peek_alpha * strip_alpha)
                         .p(px(5.0 * k))
                         .child(self.notif_card(window, &n, true, cx)),
                 );
@@ -6375,7 +6711,7 @@ impl Render for IslandView {
             shape = shape.child(
                 div()
                     .size_full()
-                    .opacity(osd_alpha)
+                    .opacity(osd_alpha * strip_alpha)
                     .child(self.osd_content(now)),
             );
         } else if mini_v > 0.5 && (!self.island.hidden() || self.island.hidden_soft()) {
@@ -6392,13 +6728,13 @@ impl Render for IslandView {
             } else {
                 div().into_any_element()
             };
-            shape = shape.child(div().size_full().opacity(mini_alpha).child(content));
-        } else if !self.island.hidden() {
+            shape = shape.child(div().size_full().opacity(mini_alpha * strip_alpha).child(content));
+        } else if !self.island.hidden() && strip_alpha > 0.005 {
             if let Some(idle) = self.idle_content() {
                 shape = shape.child(
                     div()
                         .size_full()
-                        .opacity((1.0 - p).clamp(0.0, 1.0))
+                        .opacity(((1.0 - p) * strip_alpha).clamp(0.0, 1.0))
                         .child(idle),
                 );
             }
@@ -6426,5 +6762,26 @@ impl Render for IslandView {
             bg = bg.child(wash);
         }
         root.child(bg).child(shape)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::keep_one_per_display;
+    use gpui_kit::DisplayId;
+
+    #[test]
+    fn reconcile_keeps_one_window_per_display_and_closes_duplicates() {
+        let (a, b) = (DisplayId::new(1), DisplayId::new(2));
+        // Two windows now on display A (one moved there when a monitor was unplugged): keep one.
+        let entries = vec![(Some(a), 10u32), (Some(a), 11), (Some(b), 12), (None, 13)];
+        let (keep, close) = keep_one_per_display(entries, &[a, b]);
+        assert_eq!(keep, vec![(Some(a), 10), (Some(b), 12)]);
+        assert_eq!(close, vec![11, 13]);
+
+        // A display that is no longer wanted takes its window with it.
+        let (keep, close) = keep_one_per_display(vec![(Some(a), 10), (Some(b), 12)], &[a]);
+        assert_eq!(keep, vec![(Some(a), 10)]);
+        assert_eq!(close, vec![12]);
     }
 }

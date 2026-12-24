@@ -55,6 +55,8 @@ impl RectF {
 /// Design sizes at 100 % (matched to the reference NotchPixel proportions).
 pub const CLOSED_NOTCH: (f32, f32) = (190.0, 30.0);
 pub const CLOSED_PILL: (f32, f32) = (172.0, 30.0);
+/// Strip mode's resting shape: a thin strip that expands to the closed island on hover.
+pub const STRIP_SIZE: (f32, f32) = (64.0, 5.0);
 pub const OPEN_SIZE: (f32, f32) = (390.0, 270.0);
 /// The closed island while a song plays: the cover, the title, and a menu.
 pub const MINI_SIZE: (f32, f32) = (248.0, 30.0);
@@ -75,6 +77,8 @@ pub struct Layout {
     pub window: RectF,
     /// The island's shapes, in window coordinates.
     pub closed: RectF,
+    /// Strip mode's resting strip, centred at the same top as the closed island.
+    pub strip: RectF,
     pub peek: RectF,
     pub mini: RectF,
     pub osd: RectF,
@@ -103,6 +107,7 @@ pub fn layout(style: Style, size_percent: u32, pill_gap: u32, monitor: RectF) ->
     };
     let (cw, ch) = (cw * k, ch * k);
     let (ow, oh) = (OPEN_SIZE.0 * k, OPEN_SIZE.1 * k);
+    let (sw, sh) = (STRIP_SIZE.0 * k, STRIP_SIZE.1 * k);
     let (pw, ph) = (PEEK_SIZE.0 * k, PEEK_SIZE.1 * k);
     let (mw, mh) = (MINI_SIZE.0 * k, MINI_SIZE.1 * k);
     let (dw, dh) = (OSD_SIZE.0 * k, OSD_SIZE.1 * k);
@@ -119,7 +124,7 @@ pub fn layout(style: Style, size_percent: u32, pill_gap: u32, monitor: RectF) ->
         Style::Notch => ((0.0, ch * 0.5), (0.0, 26.0 * k)),
         Style::Pill => ((ch * 0.5, ch * 0.5), (26.0 * k, 26.0 * k)),
     };
-    Layout { window, closed: rect(cw, ch), peek: rect(pw, ph), mini: rect(mw, mh), osd: rect(dw, dh), open: rect(ow, oh), closed_radii, open_radii, scale: k }
+    Layout { window, closed: rect(cw, ch), strip: rect(sw, sh), peek: rect(pw, ph), mini: rect(mw, mh), osd: rect(dw, dh), open: rect(ow, oh), closed_radii, open_radii, scale: k }
 }
 
 /// The Devices tab: up to this many devices get a full-width row each, more share two columns.
@@ -287,6 +292,22 @@ mod tests {
         assert_eq!(shape(&l, 0.0, 0.0), l.closed);
         assert_eq!(shape(&l, 1.0, 0.0), l.open);
         assert_eq!(shape(&l, 0.0, 1.0), l.peek);
+    }
+
+    #[test]
+    fn strip_rests_centred_and_flush_with_the_closed_top_edge() {
+        for style in [Style::Notch, Style::Pill] {
+            for pct in [60, 100, 160] {
+                let l = layout(style, pct, 12, MON);
+                assert_eq!(l.strip.w, (STRIP_SIZE.0 * l.scale).round());
+                assert_eq!(l.strip.h, (STRIP_SIZE.1 * l.scale).round());
+                assert_eq!(l.strip.y, l.closed.y);
+                assert!(((l.strip.x + l.strip.w / 2.0) - l.window.w / 2.0).abs() <= 1.0);
+                assert!(l.strip.x >= 0.0 && l.strip.right() <= l.window.w);
+                let (top, bottom) = radii(&l, 0.0, l.strip);
+                assert!(top <= l.strip.h / 2.0 + 0.001 && bottom <= l.strip.h / 2.0 + 0.001);
+            }
+        }
     }
 
     #[test]

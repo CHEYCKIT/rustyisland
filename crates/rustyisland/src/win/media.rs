@@ -48,6 +48,8 @@ pub enum Cmd {
     Mute(bool),
     /// Focus / open the player app.
     Activate(String),
+    /// Toggle the player app window (restore/launch with optional topmost, or WM_CLOSE / minimize).
+    ToggleApp { app: String, close: bool, topmost: bool },
     /// Re-read sessions right away (fired by GSMTC change events or override expiry).
     Refresh,
 }
@@ -280,6 +282,9 @@ pub fn spawn(tx: Tx) -> mpsc::Sender<Cmd> {
                 }
                 Cmd::Activate(app) => {
                     let _ = super::appicon::activate_app(&app);
+                }
+                Cmd::ToggleApp { app, close, topmost } => {
+                    let _ = super::appicon::toggle_player_app(&app, close, topmost);
                 }
                 Cmd::Refresh => {
                     should_read = true;

@@ -12,19 +12,20 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, CreateRectRgn, DeleteObject, GetMonitorInfoW, HRGN, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
-    MONITORINFO, MonitorFromPoint, MonitorFromWindow, ScreenToClient,
+    ClientToScreen, CreateRectRgn, DeleteObject, GetMonitorInfoW, HRGN, IntersectRect, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow, ScreenToClient,
 };
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DROPSHADOW, CallWindowProcW, DefWindowProcW, GCL_STYLE, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC, GetClassLongPtrW,
-    GetClassNameW, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IsWindowVisible, MA_NOACTIVATE, MINMAXINFO,
-    HTTRANSPARENT, SC_MINIMIZE, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-    SWP_NOSIZE, SWP_NOZORDER, SetClassLongPtrW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WM_GETMINMAXINFO,
-    WM_MOUSEACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING, WNDPROC, WindowFromPoint,
-    WS_CAPTION, WS_CLIPSIBLINGS,
-    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-    WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    CS_DROPSHADOW, CallWindowProcW, DefWindowProcW, GCL_STYLE, GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC,
+    GetClassLongPtrW, GetClassNameW, GetCursorPos, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+    HWND_TOPMOST, HTTRANSPARENT, IsIconic, IsWindowVisible, MA_NOACTIVATE, MINMAXINFO, SC_MINIMIZE, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+    SetClassLongPtrW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WM_GETMINMAXINFO, WM_MOUSEACTIVATE,
+    WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING, WNDPROC, WindowFromPoint, WS_CAPTION,
+    WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_WINDOWEDGE,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 use island_core::shape::Shape;
@@ -268,6 +269,34 @@ pub fn place(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
     }
 }
 
+/// True for Windows shell surfaces (Start menu, tray, OSDs, popup menus, tooltips) that should stay above overlays.
+pub fn is_shell_window(hwnd: HWND) -> bool {
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if n <= 0 {
+        return true;
+    }
+    let cls = String::from_utf16_lossy(&buf[..n as usize]);
+    matches!(
+        cls.as_str(),
+        "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "Windows.UI.Core.CoreWindow"
+            | "DV2ControlHost"
+            | "MultitaskingViewFrame"
+            | "ForegroundStaging"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "Progman"
+            | "WorkerW"
+            | "#32768"
+            | "tooltips_class32"
+            | "Xaml_WindowedPopupClass"
+            | "SysShadow"
+            | "DropDown"
+    )
+}
+
 /// Raises the window to topmost unconditionally (used on reveal, open, and monitor changes).
 pub fn force_topmost(hwnd: HWND) {
     unsafe {
@@ -277,6 +306,59 @@ pub fn force_topmost(hwnd: HWND) {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         if ex & WS_EX_TOPMOST.0 == 0 {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex | WS_EX_TOPMOST.0) as isize);
+        }
+    }
+}
+
+/// Re-asserts topmost only when demoted or covered by a foreign non-shell topmost window.
+/// Checks the visible pill/island area (`shape_screen_rect`: `[x0, y0, x1, y1]` in physical screen px) if provided.
+pub fn ensure_topmost(hwnd: HWND, shape_screen_rect: Option<[i32; 4]>) {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if ex & WS_EX_TOPMOST.0 == 0 {
+            force_topmost(hwnd);
+            return;
+        }
+        let target = match shape_screen_rect {
+            Some([l, t, r, b]) if r > l && b > t => RECT { left: l, top: t, right: r, bottom: b },
+            _ => {
+                let mut wr = RECT::default();
+                if GetWindowRect(hwnd, &mut wr).is_err() {
+                    return;
+                }
+                wr
+            }
+        };
+        let self_pid = GetCurrentProcessId();
+        let mut above = GetWindow(hwnd, GW_HWNDPREV).ok();
+        let mut covered = false;
+        while let Some(w) = above {
+            if w.0.is_null() {
+                break;
+            }
+            if w != hwnd {
+                if (GetWindowLongPtrW(w, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) == 0 {
+                    break;
+                }
+                if IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool() && !is_shell_window(w) {
+                    let mut apid = 0u32;
+                    GetWindowThreadProcessId(w, Some(&mut apid));
+                    if apid != self_pid {
+                        let mut wr = RECT::default();
+                        let mut inter = RECT::default();
+                        if GetWindowRect(w, &mut wr).is_ok() && IntersectRect(&mut inter, &target, &wr).as_bool() {
+                            if (inter.right - inter.left) * (inter.bottom - inter.top) >= 256 {
+                                covered = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            above = GetWindow(w, GW_HWNDPREV).ok();
+        }
+        if covered {
+            force_topmost(hwnd);
         }
     }
 }

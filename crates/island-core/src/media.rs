@@ -51,7 +51,8 @@ pub fn names(entry: &str, id: &str) -> bool {
     if entry.trim().eq_ignore_ascii_case(id.trim()) {
         return true;
     }
-    tokens(id).iter().any(|t| t == want)
+    let want_tail = want.rsplit('.').next().unwrap_or(want);
+    tokens(id).iter().any(|t| t == want || t.rsplit('.').next() == Some(want_tail) && !want_tail.is_empty())
 }
 
 impl AppFilter {
@@ -95,6 +96,16 @@ pub fn pick<'a>(sessions: &'a [Session], filter: &AppFilter) -> Option<&'a Sessi
     let newest = |a: &&Session, b: &&Session| a.since.total_cmp(&b.since);
     let allowed = || sessions.iter().filter(|s| filter.allows(&s.app));
     allowed().filter(|s| s.playing).max_by(newest).or_else(|| allowed().max_by(newest))
+}
+
+/// Same as [`pick`], but honours an explicit user-chosen player (`preferred`) when it is still present and allowed.
+pub fn pick_with_preferred<'a>(sessions: &'a [Session], filter: &AppFilter, preferred: Option<&str>) -> Option<&'a Session> {
+    if let Some(pref) = preferred {
+        if let Some(found) = sessions.iter().find(|s| filter.allows(&s.app) && s.app.eq_ignore_ascii_case(pref)) {
+            return Some(found);
+        }
+    }
+    pick(sessions, filter)
 }
 
 /// "Pause the others when one starts" (the island's answer to a video starting while music plays).
@@ -220,6 +231,15 @@ mod tests {
         // an allow list that matches nothing running shows nothing (the list is not empty, so it applies)
         let f = AppFilter::new(FilterMode::Allow, vec!["tidal".into()]);
         assert!(pick(&list, &f).is_none());
+    }
+
+    #[test]
+    fn pick_with_preferred_honours_selected_player() {
+        let list = [s("Spotify.exe", true, 1.0), s("Chrome", true, 5.0)];
+        assert_eq!(pick_with_preferred(&list, &AppFilter::default(), Some("Spotify.exe")).unwrap().app, "Spotify.exe");
+        assert_eq!(pick_with_preferred(&list, &AppFilter::default(), Some("gone.exe")).unwrap().app, "Chrome");
+        let block = AppFilter::new(FilterMode::Block, vec!["spotify".into()]);
+        assert_eq!(pick_with_preferred(&list, &block, Some("Spotify.exe")).unwrap().app, "Chrome");
     }
 
     #[test]

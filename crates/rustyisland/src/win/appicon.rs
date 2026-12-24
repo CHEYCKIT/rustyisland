@@ -2,14 +2,18 @@
 //! packaged app logo, `shell:AppsFolder` icon, or running `.exe` icon;
 //! and clicking the cover art brings that player window to the front (or launches it).
 
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use windows::ApplicationModel::AppInfo;
 use windows::Foundation::Size;
-use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HWND, LPARAM, SIZE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HWND, LPARAM, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDIBits,
-    GetObjectW, HBITMAP,
+    GetObjectW, HBITMAP, IntersectRect,
 };
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
@@ -18,17 +22,20 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW,
+    AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Shell::{
     AO_NONE, ApplicationActivationManager, IApplicationActivationManager, IShellItemImageFactory, SHCreateItemFromParsingName,
     SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, DestroyIcon, EnumChildWindows, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetForegroundWindow, GetIconInfo,
-    GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, HICON, ICONINFO, IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW,
-    SW_SHOWNORMAL, SetForegroundWindow, ShowWindow, WS_EX_TOOLWINDOW,
+    BringWindowToTop, DestroyIcon, EnumChildWindows, EnumWindows, GW_HWNDPREV, GW_OWNER, GWL_EXSTYLE, GetForegroundWindow,
+    GetIconInfo, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowThreadProcessId, HICON,
+    HWND_NOTOPMOST, HWND_TOPMOST, ICONINFO, IMAGE_ICON, IsIconic, IsWindow, IsWindowVisible, LR_LOADFROMFILE, LoadImageW,
+    PostMessageW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow, WM_CLOSE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST,
 };
 use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR, w};
 
@@ -51,6 +58,22 @@ pub fn app_display_fallback(aumid: &str) -> String {
     let head = tail.split('!').next().unwrap_or(tail);
     let base = head.split('_').next().unwrap_or(head);
     let clean = base.strip_suffix(".exe").or_else(|| base.strip_suffix(".EXE")).unwrap_or(base);
+    let low = clean.to_lowercase();
+    if low == "dev.sfg.orchard" || low.ends_with(".orchard") || low == "orchard" {
+        return "Orchard".to_string();
+    }
+    if low == "com.github.ivasy.ytubic" || low.ends_with(".ytubic") || low == "ytubic" {
+        return "YTubic".to_string();
+    }
+    if low.starts_with("brave._crx_") {
+        return "Brave App".to_string();
+    }
+    if low.starts_with("chrome._crx_") {
+        return "Chrome App".to_string();
+    }
+    if low.starts_with("msedge._crx_") {
+        return "Edge App".to_string();
+    }
     let name = clean.rsplit('.').next().unwrap_or(clean).trim();
     if name.is_empty() { "App".to_string() } else { name.to_string() }
 }
@@ -231,8 +254,43 @@ fn exe_path(id: &str) -> Option<String> {
     exe_path_any(&[candidate_exe(id)])
 }
 
+/// Companion `<exe-stem>.ico` next to an executable or its parent/`launcher` folders. Updater-managed
+/// apps like Orchard ship the running versioned exe with no embedded icons; the real logo lives beside
+/// the launcher (e.g. `Orchard Updater\launcher\orchard.ico`).
+fn companion_ico(exe: &Path) -> Option<PathBuf> {
+    let stem = exe.file_stem()?;
+    let in_dir = |dir: &Path| dir.join(stem).with_extension("ico");
+    let dir1 = exe.parent()?;
+    let dir2 = dir1.parent();
+    let dir3 = dir2.and_then(Path::parent);
+    let mut candidates = vec![in_dir(dir1)];
+    if let Some(d2) = dir2 {
+        candidates.push(in_dir(d2));
+        candidates.push(in_dir(&d2.join("launcher")));
+    }
+    if let Some(d3) = dir3 {
+        candidates.push(in_dir(&d3.join("launcher")));
+        candidates.push(in_dir(d3));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn load_ico(path: &Path) -> Option<Arc<Raw>> {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    unsafe {
+        let handle = LoadImageW(None, PCWSTR(wide.as_ptr()), IMAGE_ICON, 64, 64, LR_LOADFROMFILE).ok()?;
+        let icon = HICON(handle.0);
+        let raw = icon_pixels(icon);
+        let _ = DestroyIcon(icon);
+        raw
+    }
+}
+
 fn from_exe(id: &str) -> Option<Arc<Raw>> {
-    let path = exe_path(id)?;
+    let path = exe_path_any(&candidate_exes(id, ""))?;
+    if let Some(raw) = companion_ico(Path::new(&path)).and_then(|ico| load_ico(&ico)) {
+        return Some(raw);
+    }
     unsafe {
         let mut info = SHFILEINFOW::default();
         let r = SHGetFileInfoW(
@@ -306,6 +364,89 @@ struct FindApp {
     id_lower: String,
     want_exes: Vec<String>,
     found: Option<HWND>,
+    hidden: Option<HWND>,
+}
+
+static ACTIVE_PLAYER_HWND: AtomicIsize = AtomicIsize::new(0);
+static ACTIVE_PLAYER_PID: AtomicU32 = AtomicU32::new(0);
+
+fn set_active_player_topmost(hwnd: HWND) {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    ACTIVE_PLAYER_HWND.store(hwnd.0 as isize, Ordering::Release);
+    ACTIVE_PLAYER_PID.store(pid, Ordering::Relaxed);
+}
+
+pub fn clear_player_topmost() {
+    ACTIVE_PLAYER_HWND.store(0, Ordering::Release);
+    ACTIVE_PLAYER_PID.store(0, Ordering::Relaxed);
+}
+
+/// Re-asserts Always on Top on the media player opened/restored from the island when another
+/// foreign non-shell topmost window covers it. Returns true if the player window was raised.
+pub fn ensure_player_topmost(island_hwnd: HWND) -> bool {
+    let raw = ACTIVE_PLAYER_HWND.load(Ordering::Acquire);
+    if raw == 0 {
+        return false;
+    }
+    let player = HWND(raw as *mut _);
+    unsafe {
+        if !IsWindow(Some(player)).as_bool() {
+            clear_player_topmost();
+            return false;
+        }
+        let expected_pid = ACTIVE_PLAYER_PID.load(Ordering::Relaxed);
+        let mut actual_pid = 0u32;
+        GetWindowThreadProcessId(player, Some(&mut actual_pid));
+        if expected_pid != 0 && actual_pid != expected_pid {
+            clear_player_topmost();
+            return false;
+        }
+        if !IsWindowVisible(player).as_bool() || IsIconic(player).as_bool() {
+            return false;
+        }
+        if (GetWindowLongPtrW(player, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) == 0 {
+            let _ = SetWindowPos(player, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            return true;
+        }
+        let mut pr = RECT::default();
+        if GetWindowRect(player, &mut pr).is_err() || pr.right <= pr.left || pr.bottom <= pr.top {
+            return false;
+        }
+        let self_pid = GetCurrentProcessId();
+        let mut above = GetWindow(player, GW_HWNDPREV).ok();
+        let mut covered = false;
+        while let Some(w) = above {
+            if w.0.is_null() {
+                break;
+            }
+            if w != player && w != island_hwnd {
+                if (GetWindowLongPtrW(w, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) == 0 {
+                    break;
+                }
+                if IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool() && !super::window::is_shell_window(w) {
+                    let mut apid = 0u32;
+                    GetWindowThreadProcessId(w, Some(&mut apid));
+                    if apid != self_pid {
+                        let mut wr = RECT::default();
+                        let mut inter = RECT::default();
+                        if GetWindowRect(w, &mut wr).is_ok() && IntersectRect(&mut inter, &pr, &wr).as_bool() {
+                            if (inter.right - inter.left) * (inter.bottom - inter.top) >= 256 {
+                                covered = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            above = GetWindow(w, GW_HWNDPREV).ok();
+        }
+        if covered {
+            let _ = SetWindowPos(player, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            return true;
+        }
+    }
+    false
 }
 
 fn process_exe_and_aumid(pid: u32) -> (Option<String>, Option<String>) {
@@ -362,9 +503,6 @@ unsafe extern "system" fn check_child(hwnd: HWND, lp: LPARAM) -> BOOL {
 unsafe extern "system" fn enum_top(hwnd: HWND, lp: LPARAM) -> BOOL {
     let ctx = unsafe { &mut *(lp.0 as *mut FindApp) };
     unsafe {
-        if !IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
-            return BOOL(1);
-        }
         if GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.0.is_null()) {
             return BOOL(1);
         }
@@ -384,11 +522,131 @@ unsafe extern "system" fn enum_top(hwnd: HWND, lp: LPARAM) -> BOOL {
             hit = cm.matched;
         }
         if hit {
-            ctx.found = Some(hwnd);
-            return BOOL(0);
+            if IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                ctx.found = Some(hwnd);
+                return BOOL(0);
+            }
+            if ctx.hidden.is_none() && GetWindowTextLengthW(hwnd) > 0 {
+                ctx.hidden = Some(hwnd);
+            }
         }
     }
     BOOL(1)
+}
+
+/// Locates Orchard's official launcher (`orchard-updater-win_x64.exe`) and its working directory so
+/// Qt6 DLLs and runtime environment are properly loaded (never launching `versions\...\orchard.exe` directly).
+fn orchard_launch_target(running_exe: Option<&str>) -> Option<(PathBuf, PathBuf)> {
+    let mut candidates = Vec::new();
+    if let Some(p) = running_exe {
+        let path = PathBuf::from(p);
+        // ...\Orchard Updater\versions\<ver>\orchard.exe -> ...\Orchard Updater\launcher\orchard-updater-win_x64.exe
+        if let Some(root) = path.parent().and_then(|d| d.parent()).and_then(|d| d.parent()) {
+            candidates.push(root.join("launcher").join("orchard-updater-win_x64.exe"));
+        }
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let base = PathBuf::from(local).join("Programs");
+        candidates.push(base.join("Orchard Updater").join("launcher").join("orchard-updater-win_x64.exe"));
+        candidates.push(base.join("Orchard").join("Orchard.exe"));
+    }
+    for exe in candidates {
+        if exe.is_file() {
+            let dir = exe.parent().map(|d| {
+                let ext = d.join("extensions");
+                if ext.is_dir() { ext } else { d.to_path_buf() }
+            }).unwrap_or_else(|| PathBuf::from("."));
+            return Some((exe, dir));
+        }
+    }
+    None
+}
+
+fn spawn_topmost_after_launch(aumid: String, want_exes: Vec<String>) {
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(250));
+            let mut finder = FindApp {
+                id_lower: aumid.trim().to_lowercase(),
+                want_exes: want_exes.clone(),
+                found: None,
+                hidden: None,
+            };
+            unsafe {
+                let _ = EnumWindows(Some(enum_top), LPARAM(&mut finder as *mut _ as isize));
+                if let Some(hwnd) = finder.found {
+                    if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+                        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                        set_active_player_topmost(hwnd);
+                        return;
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn launch_app_fallback(aumid: &str, want_exes: &[String], topmost: bool) -> bool {
+    let running_path = exe_path_any(want_exes);
+    let is_orchard = aumid.to_lowercase().contains("orchard")
+        || want_exes.iter().any(|e| e == "orchard.exe")
+        || running_path.as_deref().is_some_and(|p| p.to_lowercase().contains("orchard updater"));
+
+    unsafe {
+        // Orchard uses Qt6 DLLs in components\qt and MUST be launched via orchard-updater-win_x64.exe.
+        if is_orchard {
+            if let Some((launcher, work_dir)) = orchard_launch_target(running_path.as_deref()) {
+                let r = ShellExecuteW(
+                    None,
+                    w!("open"),
+                    &HSTRING::from(launcher.to_string_lossy().as_ref()),
+                    PCWSTR::null(),
+                    &HSTRING::from(work_dir.to_string_lossy().as_ref()),
+                    SW_SHOWNORMAL,
+                );
+                if r.0 as usize > 32 {
+                    if topmost {
+                        spawn_topmost_after_launch(aumid.to_string(), want_exes.to_vec());
+                    }
+                    return true;
+                }
+            }
+        }
+
+        if let Some(path) = running_path {
+            let work_dir = PathBuf::from(&path).parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
+            let dir_h = HSTRING::from(work_dir.as_str());
+            let dir_pc = if work_dir.is_empty() { PCWSTR::null() } else { PCWSTR(dir_h.as_ptr()) };
+            let r = ShellExecuteW(None, w!("open"), &HSTRING::from(path), PCWSTR::null(), dir_pc, SW_SHOWNORMAL);
+            if r.0 as usize > 32 {
+                if topmost {
+                    spawn_topmost_after_launch(aumid.to_string(), want_exes.to_vec());
+                }
+                return true;
+            }
+        }
+
+        if !aumid.trim().is_empty() {
+            if let Ok(mgr) = CoCreateInstance::<_, IApplicationActivationManager>(&ApplicationActivationManager, None, CLSCTX_ALL) {
+                if mgr.ActivateApplication(&HSTRING::from(aumid), PCWSTR::null(), AO_NONE).is_ok() {
+                    if topmost {
+                        spawn_topmost_after_launch(aumid.to_string(), want_exes.to_vec());
+                    }
+                    return true;
+                }
+            }
+            let target = format!("shell:AppsFolder\\{aumid}");
+            let r = ShellExecuteW(None, w!("open"), &HSTRING::from(target), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+            if r.0 as usize > 32 {
+                if topmost {
+                    spawn_topmost_after_launch(aumid.to_string(), want_exes.to_vec());
+                }
+                return true;
+            }
+        }
+    }
+    false
 }
 
 unsafe fn focus_hwnd(hwnd: HWND) {
@@ -416,41 +674,66 @@ unsafe fn focus_hwnd(hwnd: HWND) {
     }
 }
 
-/// Brings the notifying app's window to the front, falling back to `IApplicationActivationManager`,
-/// re-launching the running executable (to wake tray-minimized apps), or opening `shell:AppsFolder\<aumid>`.
+/// Brings the notifying app's window to the front, falling back to the launcher/executable or `shell:AppsFolder\<aumid>`.
 pub fn activate_notif_app(aumid: &str, display: &str) -> bool {
     let want_exes = candidate_exes(aumid, display);
-    let mut finder = FindApp { id_lower: aumid.trim().to_lowercase(), want_exes: want_exes.clone(), found: None };
+    let mut finder = FindApp { id_lower: aumid.trim().to_lowercase(), want_exes: want_exes.clone(), found: None, hidden: None };
     unsafe {
         let _ = EnumWindows(Some(enum_top), LPARAM(&mut finder as *mut _ as isize));
-        if let Some(hwnd) = finder.found {
+        if let Some(hwnd) = finder.found.or(finder.hidden) {
             focus_hwnd(hwnd);
             return true;
         }
-        if !aumid.trim().is_empty() {
-            // Packaged / Start-Menu AUMID activation (COM is already initialized on the worker thread).
-            if let Ok(mgr) = CoCreateInstance::<_, IApplicationActivationManager>(&ApplicationActivationManager, None, CLSCTX_ALL) {
-                if mgr.ActivateApplication(&HSTRING::from(aumid), PCWSTR::null(), AO_NONE).is_ok() {
-                    return true;
-                }
-            }
-        }
-        if let Some(path) = exe_path_any(&want_exes) {
-            let r = ShellExecuteW(None, w!("open"), &HSTRING::from(path), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
-            if r.0 as usize > 32 {
-                return true;
-            }
-        }
-        if !aumid.trim().is_empty() {
-            let target = format!("shell:AppsFolder\\{aumid}");
-            let r = ShellExecuteW(None, w!("open"), &HSTRING::from(target), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
-            return r.0 as usize > 32;
-        }
-        false
     }
+    launch_app_fallback(aumid, &want_exes, false)
 }
 
-/// Brings the music player window matching `id` to the foreground, falling back to `IApplicationActivationManager` or `ShellExecuteW`.
+/// Toggles the media player window:
+/// - Hidden or minimized -> restore, focus, and apply `HWND_TOPMOST` when `topmost` is true.
+/// - Already visible -> clear topmost and close to tray (hide Orchard directly, `WM_CLOSE` for other close apps) or `SW_MINIMIZE`.
+/// - Not found -> launch (using Orchard's updater launcher so Qt6 DLLs load) and apply topmost once up.
+pub fn toggle_player_app(id: &str, close_with_wm_close: bool, topmost: bool) -> bool {
+    let want_exes = candidate_exes(id, "");
+    let mut finder = FindApp { id_lower: id.trim().to_lowercase(), want_exes: want_exes.clone(), found: None, hidden: None };
+    unsafe {
+        let _ = EnumWindows(Some(enum_top), LPARAM(&mut finder as *mut _ as isize));
+        if let Some(hwnd) = finder.found.or(finder.hidden) {
+            let is_hidden = !IsWindowVisible(hwnd).as_bool();
+            let is_minimized = IsIconic(hwnd).as_bool();
+            if is_hidden || is_minimized {
+                focus_hwnd(hwnd);
+                if topmost {
+                    let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                    set_active_player_topmost(hwnd);
+                } else {
+                    clear_player_topmost();
+                }
+            } else {
+                clear_player_topmost();
+                if (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0 {
+                    let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                }
+                if close_with_wm_close {
+                    // Orchard ignores an external WM_CLOSE and stays visible; hiding the window is what
+                    // its own close-to-tray action does (same as the Windhawk fork's Orchard branch).
+                    let is_orchard = id.to_lowercase().contains("orchard")
+                        || want_exes.iter().any(|e| e == "orchard.exe");
+                    if is_orchard {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    } else {
+                        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                } else {
+                    let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                }
+            }
+            return true;
+        }
+    }
+    launch_app_fallback(id, &want_exes, topmost)
+}
+
+/// Brings the music player window matching `id` to the foreground, falling back to launcher / `IApplicationActivationManager` / `ShellExecuteW`.
 pub fn activate_app(id: &str) -> bool {
     activate_notif_app(id, "")
 }

@@ -62,6 +62,8 @@ pub enum Event {
     Devices(Vec<island_core::devices::Device>),
     /// The right-click menu closed, with the chosen item if any.
     Menu(Option<u32>),
+    /// The Music-tab player switcher menu closed, with the chosen item if any.
+    PlayerMenu(Option<u32>),
     /// Foreground window coverage changed on the island's monitor.
     Cover(Cover),
     /// A second start of the program: show the settings.

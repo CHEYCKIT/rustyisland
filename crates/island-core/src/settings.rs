@@ -114,6 +114,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_close_apps() -> Vec<String> {
+    vec!["orchard.exe".to_string()]
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -136,6 +140,8 @@ pub struct Settings {
     pub hide_on_maximized: bool,
     /// Keeps the closed island hidden until you hover the top wake strip (notifications, OSD, and new-song flashes still show).
     pub always_hide: bool,
+    /// At rest the closed island shrinks to a thin strip and opens on hover; notifications, OSD, mini player and timer still show.
+    pub strip_mode: bool,
     /// Keeps the closed island on screen even over full-screen programs and maximized windows (the opposite of the two hide
     /// switches and of "Always hide", which it overrides).
     pub always_show: bool,
@@ -170,6 +176,13 @@ pub struct Settings {
     pub music_filter: FilterMode,
     /// The players named in the filter (`Spotify.exe`, `Chrome`, ...); a name matches a player however Windows spells it.
     pub music_apps: Vec<String>,
+    /// Clicking empty space inside the Music tab restores/opens the player with Always on Top enabled.
+    pub music_click_topmost: bool,
+    /// Keeps the island (including song-change flashes and OSDs) above other Always on Top windows.
+    pub keep_on_top: bool,
+    /// Players closed with `WM_CLOSE` (like clicking X) when toggled from the Music tab; all others are minimized.
+    #[serde(default = "default_close_apps")]
+    pub music_close_apps: Vec<String>,
     /// Legacy setting retained for backward-compatible TOML deserialization (tabs are always shown).
     #[serde(default = "default_true", skip_serializing)]
     pub clipboard: bool,
@@ -198,6 +211,7 @@ impl Default for Settings {
             hide_on_fullscreen: true,
             hide_on_maximized: false,
             always_hide: false,
+            strip_mode: false,
             always_show: false,
             notifications: true,
             notification_seconds: 5,
@@ -213,6 +227,9 @@ impl Default for Settings {
             mini_on_change: true,
             music_filter: FilterMode::Off,
             music_apps: Vec::new(),
+            music_click_topmost: true,
+            keep_on_top: true,
+            music_close_apps: default_close_apps(),
             clipboard: true,
             clipboard_max: 100,
             clipboard_persist: false,
@@ -272,6 +289,23 @@ impl Settings {
 
     pub fn music_app_filter(&self) -> AppFilter {
         AppFilter::new(self.music_filter, self.music_apps.clone())
+    }
+
+    /// True if toggling `app` from the Music tab should send `WM_CLOSE` instead of minimizing.
+    pub fn closes_on_click(&self, app: &str) -> bool {
+        self.music_close_apps.iter().any(|entry| crate::media::names(entry, app))
+    }
+
+    /// Toggles whether `app` uses `WM_CLOSE` or minimize on Music-tab click.
+    pub fn toggle_close_app(&mut self, app: &str) {
+        if let Some(pos) = self.music_close_apps.iter().position(|e| crate::media::names(e, app) && crate::media::names(app, e)) {
+            self.music_close_apps.remove(pos);
+        } else {
+            let trimmed = app.trim();
+            if !trimmed.is_empty() {
+                self.music_close_apps.push(trimmed.to_string());
+            }
+        }
     }
 
     /// The main tabs, always shown in order.
@@ -373,6 +407,14 @@ mod tests {
     }
 
     #[test]
+    fn strip_mode_is_off_by_default_and_round_trips() {
+        assert!(!Settings::default().strip_mode);
+        let s = Settings { strip_mode: true, ..Settings::default() };
+        assert!(Settings::parse(&s.to_toml()).unwrap().strip_mode);
+        assert!(!Settings::parse("strip_mode = false\n").unwrap().strip_mode);
+    }
+
+    #[test]
     fn music_filter_and_pause_others_read_from_the_file() {
         let s = Settings::parse("music_pause_others = true\nmusic_filter = \"block\"\nmusic_apps = [\"chrome\", \"msedge\"]\n").unwrap();
         assert!(s.music_pause_others);
@@ -388,5 +430,21 @@ mod tests {
         let legacy = Settings::parse("music = false\nnotifications = false\nclipboard = false\n").unwrap();
         assert_eq!(legacy.tabs(), vec![Tab::Music, Tab::Calendar, Tab::Timer, Tab::Notifications, Tab::Clipboard, Tab::Devices]);
         assert_eq!(Settings::default().tabs(), vec![Tab::Music, Tab::Calendar, Tab::Timer, Tab::Notifications, Tab::Clipboard, Tab::Devices]);
+    }
+
+    #[test]
+    fn close_apps_and_topmost_defaults_and_toggle() {
+        let mut s = Settings::default();
+        assert!(s.music_click_topmost);
+        assert!(s.keep_on_top);
+        assert!(s.closes_on_click("orchard.exe"));
+        assert!(s.closes_on_click("dev.sfg.orchard"));
+        assert!(!s.closes_on_click("ytubic.exe"));
+        s.toggle_close_app("ytubic.exe");
+        assert!(s.closes_on_click("ytubic.exe"));
+        s.toggle_close_app("orchard.exe");
+        assert!(!s.closes_on_click("orchard.exe"));
+        let back = Settings::parse(&s.to_toml()).unwrap();
+        assert_eq!(back.music_close_apps, s.music_close_apps);
     }
 }
