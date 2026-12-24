@@ -27,4 +27,5 @@ pub mod timer;
 pub mod toastxml;
 pub mod track_change;
 pub mod update;
+pub mod wash;
 pub mod web;

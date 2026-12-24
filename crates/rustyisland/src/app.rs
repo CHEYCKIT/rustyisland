@@ -25,6 +25,7 @@ use island_core::clock;
 use island_core::cover::{Cover, Rect};
 use island_core::devices::Kind;
 use island_core::flip;
+use island_core::wash;
 use island_core::geometry::{self, Layout, RectF};
 use island_core::i18n::{Arg, Catalog};
 use island_core::marquee::{self, Marquee};
@@ -671,6 +672,8 @@ struct IslandView {
     leaving: (SharedString, String),
     /// The cover's current flip picture, dropped from the GPU atlas when the next one replaces it.
     flip_img: RefCell<Option<Arc<RenderImage>>>,
+    /// Silhouette-masked music blur wash cached by `(blur_ptr, w_px, h_px, ear_10, top_10, bot_10)`.
+    wash_img: RefCell<Option<((usize, u32, u32, i32, i32, i32), Arc<RenderImage>)>>,
     /// Optimistic play/pause override right after clicking toggle (app, expected_playing, expiry_secs).
     play_override: Option<(String, bool, f64)>,
     /// Calendar state read from rustyfiles' cached `.ics` feeds.
@@ -958,6 +961,7 @@ impl IslandView {
             change: None,
             leaving: (SharedString::default(), String::new()),
             flip_img: RefCell::new(None),
+            wash_img: RefCell::new(None),
             play_override: None,
             cal_has_feeds: false,
             cal_events: Vec::new(),
@@ -2576,13 +2580,45 @@ impl IslandView {
         }
     }
 
-    /// Blurred song cover wash covering the whole open island.
-    /// Carries explicit corner radii because GPUI's `overflow_hidden` only clips rectangles.
-    /// The blurred cover wash and its shade, filling whatever parent it is given — the silhouette-wide
-    /// background layer, so the art continues seamlessly into the notch ears.
-    fn music_wash(&self, alpha: f32) -> Option<AnyElement> {
+    /// Silhouette-masked blurred song cover wash and vertical shade, cached per `(blur, size, radii)`
+    /// so it stays clipped to rounded corners and concave notch ears without Win32 `SetWindowRgn` (#29).
+    fn music_wash(
+        &self,
+        alpha: f32,
+        w: f32,
+        h: f32,
+        ear: f32,
+        top: f32,
+        bottom: f32,
+        window: &mut Window,
+    ) -> Option<AnyElement> {
         let row = self.current_row()?;
-        let blur = self.pic(&row.blur)?;
+        let raw = row.blur.as_ref()?;
+        let sf = window.scale_factor();
+        let w_px = (w * sf).round().max(1.0) as u32;
+        let h_px = (h * sf).round().max(1.0) as u32;
+        let (e_px, t_px, b_px) = (ear * sf, top * sf, bottom * sf);
+        let key = (
+            Arc::as_ptr(raw) as usize,
+            w_px,
+            h_px,
+            (e_px * 10.0).round() as i32,
+            (t_px * 10.0).round() as i32,
+            (b_px * 10.0).round() as i32,
+        );
+        let cached = self.wash_img.borrow().as_ref().filter(|(k, _)| *k == key).map(|(_, ri)| ri.clone());
+        let ri = match cached {
+            Some(ri) => ri,
+            None => {
+                let px_buf = wash::render(&raw.bgra, raw.w, raw.h, w_px, h_px, e_px, t_px, b_px)?;
+                let buf = image::RgbaImage::from_raw(w_px, h_px, px_buf)?;
+                let ri = Arc::new(RenderImage::new(vec![image::Frame::new(buf)]));
+                if let Some((_, old)) = self.wash_img.borrow_mut().replace((key, ri.clone())) {
+                    let _ = window.drop_image(old);
+                }
+                ri
+            }
+        };
         Some(
             div()
                 .absolute()
@@ -2590,19 +2626,7 @@ impl IslandView {
                 .left_0()
                 .size_full()
                 .opacity(alpha)
-                .child(img(blur).size_full().object_fit(ObjectFit::Cover))
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full()
-                        .bg(linear_gradient(
-                            180.0,
-                            linear_color_stop(rgba(0x00000038), 0.0),
-                            linear_color_stop(rgba(0x000000cc), 1.0),
-                        )),
-                )
+                .child(img(ri).size_full().object_fit(ObjectFit::Fill))
                 .into_any_element(),
         )
     }
@@ -5905,25 +5929,25 @@ impl Render for IslandView {
         }
 
         // One background for the whole silhouette — body, ears and corner tabs alike — so the theme
-        // tint and the music wash can never seam between separately painted pieces. The tint is painted as the
-        // silhouette itself, anti-aliased; the wash is a rectangle, which the window region clips.
+        // tint and the music wash share the same anti-aliased outline with no Win32 region clipping (#23, #29).
         let ear_pad = if ear > 0.5 && rt == 0 { ear } else { 0.0 };
+        let top_r = if rt == 0 { 0.0 } else { top };
+        let wash = if p > 0.5 && self.island.tab() == Tab::Music && blur_alpha > 0.005 {
+            self.music_wash(blur_alpha, r.w + ear_pad * 2.0, r.h, ear_pad, top_r, bottom, window)
+        } else {
+            None
+        };
         let mut bg = div()
             .absolute()
             .left(px(r.x - ear_pad))
             .top(px(r.y))
             .w(px(r.w + ear_pad * 2.0))
-            .h(px(r.h))
-            .child(Self::silhouette(
-                if has_music_blur && blur_alpha >= 0.99 { rgba(0x0b0b0eff) } else { base_bg },
-                ear_pad,
-                if rt == 0 { 0.0 } else { top },
-                bottom,
-            ));
-        if p > 0.5 && self.island.tab() == Tab::Music && blur_alpha > 0.005 {
-            if let Some(wash) = self.music_wash(blur_alpha) {
-                bg = bg.child(wash);
-            }
+            .h(px(r.h));
+        if wash.is_none() || blur_alpha < 0.99 {
+            bg = bg.child(Self::silhouette(base_bg, ear_pad, top_r, bottom));
+        }
+        if let Some(wash) = wash {
+            bg = bg.child(wash);
         }
         root.child(bg).child(shape)
     }
