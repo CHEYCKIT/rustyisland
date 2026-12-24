@@ -177,6 +177,8 @@ pub struct Settings {
     pub clipboard_max: u32,
     /// Writes the clipboard history to disk so it survives a restart. Off by default: copied text can be a password.
     pub clipboard_persist: bool,
+    /// Turns the clipboard section off completely: no tab, no history, no clipboard watching.
+    pub disable_clipboard: bool,
     pub start_with_windows: bool,
     /// Quits when rustyfiles exits.
     pub close_with_rustyfiles: bool,
@@ -216,6 +218,7 @@ impl Default for Settings {
             clipboard: true,
             clipboard_max: 100,
             clipboard_persist: false,
+            disable_clipboard: false,
             start_with_windows: false,
             close_with_rustyfiles: false,
             reduce_motion: false,
@@ -274,10 +277,15 @@ impl Settings {
         AppFilter::new(self.music_filter, self.music_apps.clone())
     }
 
-    /// The main tabs, always shown in order.
+    /// The main tabs, in order. The Clipboard tab is left out when the clipboard is disabled.
     pub fn tabs(&self) -> Vec<crate::state::Tab> {
         use crate::state::Tab;
-        vec![Tab::Music, Tab::Calendar, Tab::Timer, Tab::Notifications, Tab::Clipboard, Tab::Devices]
+        let mut tabs = vec![Tab::Music, Tab::Calendar, Tab::Timer, Tab::Notifications];
+        if !self.disable_clipboard {
+            tabs.push(Tab::Clipboard);
+        }
+        tabs.push(Tab::Devices);
+        tabs
     }
 }
 
@@ -380,6 +388,18 @@ mod tests {
         assert!(!f.allows("Chrome") && f.allows("Spotify.exe"));
         assert!(!Settings::default().music_pause_others, "off until asked for: it pauses other programs");
         assert!(Settings::parse("music_filter = \"sometimes\"").is_err());
+    }
+
+    #[test]
+    fn clipboard_can_be_disabled_completely() {
+        use crate::state::Tab;
+        assert!(!Settings::default().disable_clipboard);
+        assert!(Settings::default().tabs().contains(&Tab::Clipboard));
+        let off = Settings::parse("disable_clipboard = true\n").unwrap();
+        assert!(!off.tabs().contains(&Tab::Clipboard));
+        assert_eq!(off.tabs(), vec![Tab::Music, Tab::Calendar, Tab::Timer, Tab::Notifications, Tab::Devices]);
+        assert!(Settings::parse(&off.to_toml()).unwrap().disable_clipboard);
+        assert!(!Settings::parse(&Settings { disable_clipboard: false, ..Settings::default() }.to_toml()).unwrap().disable_clipboard);
     }
 
     #[test]

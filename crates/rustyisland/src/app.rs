@@ -788,6 +788,7 @@ impl IslandView {
         };
         let cover_mon = Arc::new(Mutex::new(mon_phys));
 
+        win::CLIPBOARD_ON.store(!settings.disable_clipboard, Ordering::Relaxed);
         let mut island = Island::new(timing(&settings));
         let mut tabs = settings.tabs();
         tabs.push(Tab::Settings);
@@ -833,7 +834,7 @@ impl IslandView {
 
         let mut clip_images: HashMap<u64, (Vec<u8>, Arc<win::image::Raw>)> = HashMap::new();
         let mut imgs: HashMap<usize, (Arc<win::image::Raw>, Arc<RenderImage>)> = HashMap::new();
-        let history = if settings.clipboard_persist {
+        let history = if settings.clipboard_persist && !settings.disable_clipboard {
             let h = history_path()
                 .and_then(|p| std::fs::read_to_string(p).ok())
                 .map(|t| History::from_json(&t, settings.clipboard_max as usize))
@@ -1282,7 +1283,7 @@ impl IslandView {
         while let Ok(ev) = self.rx.try_recv().or_else(|_| self.rx_ui.try_recv()) {
             changed = true;
             match ev {
-                Event::Clip(text) => {
+                Event::Clip(text) if !self.settings.disable_clipboard => {
                     if self
                         .history
                         .push(&text, unix_now(), self.settings.clipboard_max as usize)
@@ -1293,7 +1294,8 @@ impl IslandView {
                         }
                     }
                 }
-                Event::ClipImage(ci) => {
+                Event::Clip(_) => {}
+                Event::ClipImage(ci) if !self.settings.disable_clipboard => {
                     self.keep_img(&ci.thumb);
                     let res = self.history.push_image(
                         ci.width,
@@ -1321,6 +1323,7 @@ impl IslandView {
                     }
                     self.prune_imgs();
                 }
+                Event::ClipImage(_) => {}
                 Event::Toast { notif, icon, peek, silent } => {
                     let id = notif.id;
                     if self.feed.push(notif) {
@@ -1514,11 +1517,15 @@ impl IslandView {
                     self.apply_settings(s, before, window, cx);
                 }
                 Event::HistoryPin { id, pinned } => {
-                    self.history.set_pinned(id, pinned);
+                    if !self.settings.disable_clipboard {
+                        self.history.set_pinned(id, pinned);
+                    }
                 }
                 Event::HistoryRemove { id } => {
-                    self.history.remove(id);
-                    self.prune_clip_images();
+                    if !self.settings.disable_clipboard {
+                        self.history.remove(id);
+                        self.prune_clip_images();
+                    }
                 }
                 Event::Quit => {
                     cx.quit();
@@ -1797,7 +1804,7 @@ impl IslandView {
     }
 
     fn save_history(&self) {
-        if self.settings.clipboard_persist {
+        if self.settings.clipboard_persist && !self.settings.disable_clipboard {
             if let Some(p) = history_path() {
                 let _ = std::fs::write(p, self.history.to_json());
             }
@@ -1951,6 +1958,22 @@ impl IslandView {
         let mut tabs = self.settings.tabs();
         tabs.push(Tab::Settings);
         self.island.set_available(&tabs);
+        win::CLIPBOARD_ON.store(!self.settings.disable_clipboard, Ordering::Relaxed);
+        if self.settings.disable_clipboard && !before.disable_clipboard {
+            self.history.clear();
+            self.clip_images.clear();
+            self.search.clear();
+            self.clip_view = ClipView::All;
+            self.prune_imgs();
+            if self.is_primary {
+                if let Some(p) = history_path() {
+                    let _ = std::fs::remove_file(p);
+                }
+                if let Some(dir) = clips_dir() {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            }
+        }
         self.filter = self.settings.music_app_filter();
         if self.settings.music_blur != before.music_blur {
             self.blur_anim.retarget(
@@ -3977,6 +4000,9 @@ impl IslandView {
     }
 
     fn clipboard_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.settings.disable_clipboard {
+            return div().into_any_element();
+        }
         let k = self.layout.scale;
         let p = self.pal;
         let entries = self.clip_entries();
@@ -4285,7 +4311,7 @@ impl IslandView {
                     ),
             );
         }
-        div().flex_1().min_h(px(0.0)).flex().flex_col().gap(px(6.0 * k)).child(header).child(self.scrolled("clip-list", &self.clip_scroll, list))
+        div().flex_1().min_h(px(0.0)).flex().flex_col().gap(px(6.0 * k)).child(header).child(self.scrolled("clip-list", &self.clip_scroll, list)).into_any_element()
     }
 
     fn toggle(
@@ -4399,7 +4425,7 @@ impl IslandView {
                 cx,
                 |s| s.music_pause_others = !s.music_pause_others,
             ));
-        let right = div()
+        let mut right = div()
             .flex_1()
             .min_w(px(0.0))
             .flex()
@@ -4412,12 +4438,22 @@ impl IslandView {
                 |s| s.mini_on_change = !s.mini_on_change,
             ))
             .child(self.toggle(
+                "t-no-clip",
+                self.tr("Disable clipboard"),
+                s.disable_clipboard,
+                cx,
+                |s| s.disable_clipboard = !s.disable_clipboard,
+            ));
+        if !s.disable_clipboard {
+            right = right.child(self.toggle(
                 "t-keep",
                 self.tr("Keep clipboard history"),
                 s.clipboard_persist,
                 cx,
                 |s| s.clipboard_persist = !s.clipboard_persist,
-            ))
+            ));
+        }
+        let right = right
             .child(self.toggle(
                 "t-start",
                 self.tr("Start with Windows"),

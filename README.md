@@ -36,6 +36,7 @@ Open on hover:
 | Always hide | keeps the closed island hidden until you hover the top strip (notifications, OSD, and new-song flashes still show) |
 | Full screen | hides while a video or game is full screen; hovering the thin top strip reveals it smoothly, and notifications still peek |
 | Maximized | optionally hides while a window is maximized (off by default); top-strip hover reveals it smoothly, and notifications still peek |
+| Disable clipboard | turns the clipboard section off completely: no tab, no history and no clipboard watching |
 
 ## Notifications: turn Windows' pop-ups off
 

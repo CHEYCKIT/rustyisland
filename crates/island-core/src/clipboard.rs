@@ -51,6 +51,12 @@ impl History {
         self.entries.is_empty()
     }
 
+    /// Drops every entry, pinned ones too, and starts the ids again.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.next_id = 0;
+    }
+
     /// Adds a text copy. Returns whether the history changed. Copying the same text again moves it to the front (keeping its pin);
     /// beyond `max` entries the oldest unpinned ones go.
     pub fn push(&mut self, text: &str, at: u64, max: usize) -> bool {
