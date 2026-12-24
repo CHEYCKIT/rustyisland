@@ -28,4 +28,5 @@ pub mod toastxml;
 pub mod track_change;
 pub mod update;
 pub mod wash;
+pub mod waveform;
 pub mod web;

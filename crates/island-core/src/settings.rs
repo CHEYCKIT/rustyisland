@@ -78,6 +78,38 @@ pub enum ClipLayout {
     Card,
 }
 
+/// Visual style of the Music tab progress bar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProgressStyle {
+    /// Ripples while playing and lies flat when paused.
+    #[default]
+    Wave,
+    /// Shimmering pixels behind a glowing head.
+    Pixels,
+    /// Glowing comet head that pulses on the audio beat and sheds sparks.
+    Comet,
+    /// Deterministic bar waveform of the song.
+    SongShape,
+    /// Plain progress line.
+    Simple,
+    /// Hearts along an elongated wave that fill one by one.
+    Hearts,
+}
+
+impl ProgressStyle {
+    pub fn next(self) -> Self {
+        match self {
+            ProgressStyle::Wave => ProgressStyle::Pixels,
+            ProgressStyle::Pixels => ProgressStyle::Comet,
+            ProgressStyle::Comet => ProgressStyle::SongShape,
+            ProgressStyle::SongShape => ProgressStyle::Simple,
+            ProgressStyle::Simple => ProgressStyle::Hearts,
+            ProgressStyle::Hearts => ProgressStyle::Wave,
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -117,6 +149,8 @@ pub struct Settings {
     pub music: bool,
     /// Whether the blurred cover art wash shows behind the Music player tab.
     pub music_blur: bool,
+    /// Visual style of the Music tab progress bar.
+    pub progress_style: ProgressStyle,
     /// What the closed notch displays when idle (no music, timer, upcoming event, or OSD).
     pub idle_notch: IdleNotch,
     /// The widgets the idle notch shows side by side (Date + Time + Battery, ...). Empty: falls back to `idle_notch`.
@@ -169,6 +203,7 @@ impl Default for Settings {
             notification_seconds: 5,
             music: true,
             music_blur: true,
+            progress_style: ProgressStyle::Wave,
             idle_notch: IdleNotch::Empty,
             idle_widgets: Vec::new(),
             notification_sound: false,
@@ -308,6 +343,7 @@ mod tests {
             style: Style::Pill,
             backdrop: Backdrop::Acrylic,
             music_blur: false,
+            progress_style: ProgressStyle::Hearts,
             idle_notch: IdleNotch::Battery,
             idle_widgets: vec![IdleNotch::Battery],
             mini_on_change: false,

@@ -32,7 +32,8 @@ use island_core::marquee::{self, Marquee};
 use island_core::media::{self, AppFilter, AutoPause};
 use island_core::motion::{Anim, Spring};
 use island_core::notifications::{Feed, Notif, ago, is_own, own_id};
-use island_core::settings::{Backdrop, ClipLayout, FilterMode, IdleNotch, Monitor, Settings, Style, TimerView};
+use island_core::settings::{Backdrop, ClipLayout, FilterMode, IdleNotch, Monitor, ProgressStyle, Settings, Style, TimerView};
+use island_core::waveform::{self, BeatDetector};
 use island_core::stopwatch::{self, Stopwatch};
 use island_core::state::{Island, Mode, Tab, Timing};
 use island_core::timer::{FOCUS_PRESETS_SECS, PRESETS_SECS, Timer, TimerPhase};
@@ -667,6 +668,10 @@ struct IslandView {
     play_anim: Anim,
     /// Smooth blur wash fade (1.0 on, 0.0 off).
     blur_anim: Anim,
+    /// Live Core Audio beat detector & current pulse (`0.0..=1.0`), used only by Comet.
+    beat: BeatDetector,
+    last_beat_t: f64,
+    beat_pulse: f32,
     /// The running song change (cover flip, title/artist leaving and rising), with the text that is leaving.
     change: Option<TrackChange>,
     leaving: (SharedString, String),
@@ -958,6 +963,9 @@ impl IslandView {
             media_seen: false,
             play_anim: Anim::new(0.0, Spring::new(26.0, 0.82)),
             blur_anim: Anim::new(blur_init, Spring::new(14.0, 1.0)),
+            beat: BeatDetector::new(),
+            last_beat_t: 0.0,
+            beat_pulse: 0.0,
             change: None,
             leaving: (SharedString::default(), String::new()),
             flip_img: RefCell::new(None),
@@ -2180,6 +2188,419 @@ impl IslandView {
         .size_full()
     }
 
+    /// Tiny wave glyph for the Settings progress-bar style cycle chip.
+    fn wave_chip_icon(sz: f32, color: u32) -> impl IntoElement {
+        canvas(
+            |_, _, _| {},
+            move |b, _, window, _| {
+                let ox = f32::from(b.origin.x);
+                let oy = f32::from(b.origin.y);
+                let w = f32::from(b.size.width);
+                let h = f32::from(b.size.height);
+                let cy = oy + h * 0.5;
+                let n = 16usize;
+                let pts: Vec<(f32, f32)> = (0..=n)
+                    .map(|i| {
+                        let t = i as f32 / n as f32;
+                        let x = ox + 0.8 + t * (w - 1.6);
+                        let y = cy - (t * std::f32::consts::TAU).sin() * (h * 0.30);
+                        (x, y)
+                    })
+                    .collect();
+                let hw = vec![(h * 0.085).max(0.75); pts.len()];
+                Self::paint_ribbon(window, &pts, &hw, rgb(color));
+            },
+        )
+        .w(px(sz))
+        .h(px(sz))
+        .flex_none()
+    }
+
+    fn paint_circle(window: &mut Window, cx: f32, cy: f32, r: f32, color: Rgba) {
+        if r <= 0.15 {
+            return;
+        }
+        const K: f32 = 0.5523;
+        let c = r * K;
+        let at = |x: f32, y: f32| point(px(x), px(y));
+        let mut pb = PathBuilder::fill();
+        pb.move_to(at(cx, cy - r));
+        pb.cubic_bezier_to(at(cx + r, cy), at(cx + c, cy - r), at(cx + r, cy - c));
+        pb.cubic_bezier_to(at(cx, cy + r), at(cx + r, cy + c), at(cx + c, cy + r));
+        pb.cubic_bezier_to(at(cx - r, cy), at(cx - c, cy + r), at(cx - r, cy + c));
+        pb.cubic_bezier_to(at(cx, cy - r), at(cx - r, cy - c), at(cx - c, cy - r));
+        pb.close();
+        if let Ok(path) = pb.build() {
+            window.paint_path(path, color);
+        }
+    }
+
+    fn paint_rrect(window: &mut Window, x: f32, y: f32, w: f32, h: f32, r: f32, color: Rgba) {
+        if w <= 0.15 || h <= 0.15 {
+            return;
+        }
+        const K: f32 = 0.5523;
+        let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
+        let at = |px_: f32, py_: f32| point(px(px_), px(py_));
+        let (x1, y1) = (x + w, y + h);
+        let mut pb = PathBuilder::fill();
+        if r <= 0.1 {
+            pb.move_to(at(x, y));
+            pb.line_to(at(x1, y));
+            pb.line_to(at(x1, y1));
+            pb.line_to(at(x, y1));
+        } else {
+            let rk = r * K;
+            pb.move_to(at(x + r, y));
+            pb.line_to(at(x1 - r, y));
+            pb.cubic_bezier_to(at(x1, y + r), at(x1 - r + rk, y), at(x1, y + r - rk));
+            pb.line_to(at(x1, y1 - r));
+            pb.cubic_bezier_to(at(x1 - r, y1), at(x1, y1 - r + rk), at(x1 - r + rk, y1));
+            pb.line_to(at(x + r, y1));
+            pb.cubic_bezier_to(at(x, y1 - r), at(x + r - rk, y1), at(x, y1 - r + rk));
+            pb.line_to(at(x, y + r));
+            pb.cubic_bezier_to(at(x + r, y), at(x, y + r - rk), at(x + r - rk, y));
+        }
+        pb.close();
+        if let Ok(path) = pb.build() {
+            window.paint_path(path, color);
+        }
+    }
+
+    fn paint_ribbon(window: &mut Window, pts: &[(f32, f32)], half_w: &[f32], color: Rgba) {
+        if pts.len() < 2 || pts.len() != half_w.len() {
+            return;
+        }
+        let n = pts.len();
+        let mut upper = Vec::with_capacity(n);
+        let mut lower = Vec::with_capacity(n);
+        for i in 0..n {
+            let (ax, ay) = pts[i.saturating_sub(1)];
+            let (bx, by) = pts[(i + 1).min(n - 1)];
+            let (dx, dy) = (bx - ax, by - ay);
+            let len = (dx * dx + dy * dy).sqrt();
+            let (nx, ny) = if len > 1e-4 { (-dy / len, dx / len) } else { (0.0, 1.0) };
+            let hw = half_w[i].max(0.2);
+            upper.push((pts[i].0 + nx * hw, pts[i].1 + ny * hw));
+            lower.push((pts[i].0 - nx * hw, pts[i].1 - ny * hw));
+        }
+        let at = |p: (f32, f32)| point(px(p.0), px(p.1));
+        let mut pb = PathBuilder::fill();
+        pb.move_to(at(upper[0]));
+        for &p in &upper[1..] {
+            pb.line_to(at(p));
+        }
+        for &p in lower.iter().rev() {
+            pb.line_to(at(p));
+        }
+        pb.close();
+        if let Ok(path) = pb.build() {
+            window.paint_path(path, color);
+        }
+        Self::paint_circle(window, pts[0].0, pts[0].1, half_w[0], color);
+        Self::paint_circle(window, pts[n - 1].0, pts[n - 1].1, half_w[n - 1], color);
+    }
+
+    fn paint_heart(window: &mut Window, cx: f32, cy: f32, size: f32, color: Rgba) {
+        if size <= 0.5 {
+            return;
+        }
+        let s = size * 0.5;
+        let at = |x: f32, y: f32| point(px(x), px(y));
+        let mut pb = PathBuilder::fill();
+        pb.move_to(at(cx, cy - s * 0.36));
+        pb.cubic_bezier_to(
+            at(cx - s, cy - s * 0.16),
+            at(cx - s * 0.25, cy - s * 1.02),
+            at(cx - s, cy - s * 0.86),
+        );
+        pb.cubic_bezier_to(
+            at(cx, cy + s * 0.84),
+            at(cx - s, cy + s * 0.34),
+            at(cx - s * 0.32, cy + s * 0.60),
+        );
+        pb.cubic_bezier_to(
+            at(cx + s, cy - s * 0.16),
+            at(cx + s * 0.32, cy + s * 0.60),
+            at(cx + s, cy + s * 0.34),
+        );
+        pb.cubic_bezier_to(
+            at(cx, cy - s * 0.36),
+            at(cx + s, cy - s * 0.86),
+            at(cx + s * 0.25, cy - s * 1.02),
+        );
+        pb.close();
+        if let Ok(path) = pb.build() {
+            window.paint_path(path, color);
+        }
+    }
+
+    fn paint_heart_outline(window: &mut Window, cx: f32, cy: f32, size: f32, stroke: f32, color: Rgba) {
+        if size <= 0.5 {
+            return;
+        }
+        let s = size * 0.5;
+        let cubic = |p0: (f32, f32), c1: (f32, f32), c2: (f32, f32), p1: (f32, f32), t: f32| {
+            let u = 1.0 - t;
+            let x = u * u * u * p0.0 + 3.0 * u * u * t * c1.0 + 3.0 * u * t * t * c2.0 + t * t * t * p1.0;
+            let y = u * u * u * p0.1 + 3.0 * u * u * t * c1.1 + 3.0 * u * t * t * c2.1 + t * t * t * p1.1;
+            (x, y)
+        };
+        let p0 = (cx, cy - s * 0.36);
+        let p1 = (cx - s, cy - s * 0.16);
+        let p2 = (cx, cy + s * 0.84);
+        let c1 = (cx - s * 0.25, cy - s * 1.02);
+        let c2 = (cx - s, cy - s * 0.86);
+        let c3 = (cx - s, cy + s * 0.34);
+        let c4 = (cx - s * 0.32, cy + s * 0.60);
+
+        let seg = 10usize;
+        let mut left = Vec::with_capacity(seg * 2 + 1);
+        for i in 0..=seg {
+            left.push(cubic(p0, c1, c2, p1, i as f32 / seg as f32));
+        }
+        for i in 1..=seg {
+            left.push(cubic(p1, c3, c4, p2, i as f32 / seg as f32));
+        }
+        let right: Vec<(f32, f32)> = left.iter().map(|&(x, y)| (2.0 * cx - x, y)).collect();
+        let hw = vec![(stroke * 0.5).max(0.42); left.len()];
+        Self::paint_ribbon(window, &left, &hw, color);
+        Self::paint_ribbon(window, &right, &hw, color);
+    }
+
+    fn color_alpha(hex_rgba: u32, alpha: f32) -> Rgba {
+        let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+        rgba((hex_rgba & 0xffff_ff00) | a)
+    }
+
+    fn color_glow(hex_rgba: u32, whiten: f32, alpha: f32) -> Rgba {
+        let m = whiten.clamp(0.0, 1.0);
+        let ch = |shift: u32| -> u32 {
+            let v = ((hex_rgba >> shift) & 0xff) as f32;
+            (v + (255.0 - v) * m).round().clamp(0.0, 255.0) as u32
+        };
+        let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+        rgba((ch(24) << 24) | (ch(16) << 16) | (ch(8) << 8) | a)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn seekbar_canvas(
+        &self,
+        seek_b: Rc<Cell<Bounds<Pixels>>>,
+        style: ProgressStyle,
+        frac: f32,
+        playing: bool,
+        play_v: f32,
+        now: f64,
+        seek_h: f32,
+        hovered: bool,
+        fill_col: u32,
+        track_col: u32,
+        title: String,
+        artist: String,
+        duration: f64,
+    ) -> impl IntoElement {
+        let k = self.layout.scale;
+        let reduce = self.settings.reduce_motion;
+        let beat = if style == ProgressStyle::Comet && !reduce { self.beat_pulse } else { 0.0 };
+        let t_now = now as f32;
+        canvas(
+            move |b, _, _| seek_b.set(b),
+            move |b, _, window, _| {
+                let x0 = f32::from(b.origin.x);
+                let y0 = f32::from(b.origin.y);
+                let w = f32::from(b.size.width).max(1.0);
+                let h = f32::from(b.size.height).max(1.0);
+                let cy = y0 + h * 0.5;
+                let frac = frac.clamp(0.0, 1.0);
+                let head_x = x0 + w * frac;
+                let thumb_r = if hovered { 4.2 * k } else { 3.5 * k };
+
+                match style {
+                    ProgressStyle::Simple => {
+                        let th = seek_h;
+                        Self::paint_rrect(window, x0, cy - th * 0.5, w, th, th * 0.5, rgba(track_col));
+                        if head_x > x0 + 0.5 {
+                            Self::paint_rrect(window, x0, cy - th * 0.5, head_x - x0, th, th * 0.5, rgba(fill_col));
+                        }
+                        Self::paint_circle(window, head_x, cy, thumb_r, rgba(fill_col));
+                    }
+                    ProgressStyle::Wave => {
+                        let th = (seek_h * 0.72).max(2.6 * k);
+                        let rem_w = (x0 + w - head_x).max(0.0);
+                        if rem_w > 0.5 {
+                            Self::paint_rrect(window, head_x, cy - th * 0.45, rem_w, th * 0.9, th * 0.45, rgba(track_col));
+                        }
+                        let fill_w = (head_x - x0).max(0.0);
+                        let amp = if reduce { 0.0 } else { 3.2 * k * play_v };
+                        if fill_w > 1.0 {
+                            let steps = ((fill_w / (2.5 * k)).ceil() as usize).clamp(8, 140);
+                            let phase = t_now * 5.2;
+                            let wavelength = (18.0 * k).max(8.0);
+                            let mut pts = Vec::with_capacity(steps + 1);
+                            let mut hw = Vec::with_capacity(steps + 1);
+                            for i in 0..=steps {
+                                let u = i as f32 / steps as f32;
+                                let x = x0 + u * fill_w;
+                                // Taper softly into the playhead so the wave joins the thumb smoothly.
+                                let edge = ((1.0 - u) * 7.0).min(1.0) * (u * 12.0).min(1.0);
+                                let y = cy + ((x - x0) / wavelength * std::f32::consts::TAU - phase).sin() * amp * edge;
+                                pts.push((x, y));
+                                hw.push(th * 0.5);
+                            }
+                            Self::paint_ribbon(window, &pts, &hw, rgba(fill_col));
+                        }
+                        Self::paint_circle(window, head_x, cy, thumb_r, rgba(fill_col));
+                    }
+                    ProgressStyle::Pixels => {
+                        let cell = (3.4 * k).max(2.4);
+                        let pitch = (5.4 * k).max(3.8);
+                        let cols = ((w - cell) / pitch).floor().max(1.0) as usize;
+                        for c in 0..=cols {
+                            let px_ = x0 + c as f32 * pitch + cell * 0.5;
+                            if px_ > x0 + w - cell * 0.5 {
+                                continue;
+                            }
+                            let col = if px_ <= head_x {
+                                let hash = (c as u32).wrapping_mul(37) as f32;
+                                let shimmer = if playing && !reduce {
+                                    0.52 + 0.48 * (t_now * 4.8 + hash * 0.73).sin()
+                                } else {
+                                    0.82
+                                };
+                                let near = (1.0 - ((head_x - px_).abs() / (30.0 * k))).clamp(0.0, 1.0);
+                                Self::color_glow(fill_col, near * 0.48, (0.45 + 0.52 * shimmer).min(1.0))
+                            } else {
+                                rgba(track_col)
+                            };
+                            Self::paint_rrect(window, px_ - cell * 0.5, cy - cell * 0.5, cell, cell, cell * 0.22, col);
+                        }
+                        // Glowing head
+                        let glow_r = if hovered { 7.2 * k } else { 6.0 * k };
+                        Self::paint_circle(window, head_x, cy, glow_r, Self::color_glow(fill_col, 0.45, 0.22));
+                        Self::paint_circle(window, head_x, cy, glow_r * 0.62, Self::color_glow(fill_col, 0.65, 0.45));
+                        let head_s = if hovered { 4.8 * k } else { 4.2 * k };
+                        Self::paint_rrect(
+                            window,
+                            head_x - head_s * 0.5,
+                            cy - head_s * 0.5,
+                            head_s,
+                            head_s,
+                            head_s * 0.25,
+                            Self::color_glow(fill_col, 0.72, 1.0),
+                        );
+                    }
+                    ProgressStyle::Comet => {
+                        let base_h = (seek_h * 0.65).max(2.3 * k);
+                        let rem_w = (x0 + w - head_x).max(0.0);
+                        if rem_w > 0.5 {
+                            Self::paint_rrect(window, head_x, cy - base_h * 0.45, rem_w, base_h * 0.9, base_h * 0.45, rgba(track_col));
+                        }
+                        let fill_w = (head_x - x0).max(0.0);
+                        if fill_w > 1.0 {
+                            let steps = 28usize;
+                            let mut pts = Vec::with_capacity(steps + 1);
+                            let mut hw_outer = Vec::with_capacity(steps + 1);
+                            let mut hw_core = Vec::with_capacity(steps + 1);
+                            for i in 0..=steps {
+                                let u = i as f32 / steps as f32;
+                                pts.push((x0 + u * fill_w, cy));
+                                let taper = 0.45 + 0.55 * u * u;
+                                hw_core.push((base_h * 0.52 * taper) + (0.65 * k * beat * u * u));
+                                hw_outer.push((base_h * 1.15 * u * u) + (1.4 * k * beat * u * u));
+                            }
+                            Self::paint_ribbon(window, &pts, &hw_outer, Self::color_glow(fill_col, 0.35, 0.20 + 0.16 * beat));
+                            Self::paint_ribbon(window, &pts, &hw_core, rgba(fill_col));
+                        }
+                        // Shed sparks drifting behind the comet head while playing
+                        if playing && !reduce && fill_w > 6.0 * k {
+                            let spark_n = 11usize;
+                            let max_trail = fill_w.min(46.0 * k);
+                            for i in 0..spark_n {
+                                let seed = i as f32 * 0.618_034;
+                                let age = (t_now * (1.35 + (i % 3) as f32 * 0.22) + seed).fract();
+                                let dist = age * max_trail;
+                                let spread = ((i as f32 * 2.399_96).sin()) * (2.6 + 3.4 * beat) * k * (0.25 + 0.75 * age);
+                                let sx = head_x - dist - 2.0 * k;
+                                let sy = cy + spread;
+                                let sr = (1.55 + 0.55 * beat) * k * (1.0 - age * 0.72);
+                                let alpha = (1.0 - age) * (0.72 + 0.28 * beat);
+                                Self::paint_circle(window, sx, sy, sr, Self::color_glow(fill_col, 0.65, alpha));
+                            }
+                        }
+                        // Beat-pulsing comet head (real Core Audio beat pulse)
+                        let r_aura = (5.4 + 4.4 * beat + if hovered { 1.0 } else { 0.0 }) * k;
+                        let r_mid = (3.8 + 2.3 * beat + if hovered { 0.6 } else { 0.0 }) * k;
+                        let r_core = (3.0 + 1.15 * beat + if hovered { 0.5 } else { 0.0 }) * k;
+                        Self::paint_circle(window, head_x, cy, r_aura, Self::color_glow(fill_col, 0.35, 0.16 + 0.28 * beat));
+                        Self::paint_circle(window, head_x, cy, r_mid, Self::color_glow(fill_col, 0.55, 0.38 + 0.32 * beat));
+                        Self::paint_circle(window, head_x, cy, r_core, Self::color_glow(fill_col, 0.45 + 0.45 * beat, 1.0));
+                    }
+                    ProgressStyle::SongShape => {
+                        let bar_pitch = (5.0 * k).max(3.6);
+                        let bar_w = (2.6 * k).max(1.8);
+                        let count = ((w / bar_pitch).floor() as usize).clamp(24, 72);
+                        let bars = waveform::song_bars(&title, &artist, duration, count);
+                        let max_h = (h - 2.5 * k).max(6.0 * k);
+                        let step = w / count as f32;
+                        for (i, &bh_norm) in bars.iter().enumerate() {
+                            let bx = x0 + (i as f32 + 0.5) * step;
+                            let bh = (bh_norm * max_h).max(2.8 * k);
+                            let bar_frac = (i as f32 + 0.5) / count as f32;
+                            let col = if bar_frac <= frac {
+                                rgba(fill_col)
+                            } else if (bar_frac - frac) * (count as f32) < 1.0 {
+                                let blend = 1.0 - (bar_frac - frac) * count as f32;
+                                Self::color_alpha(fill_col, 0.30 + 0.65 * blend)
+                            } else {
+                                rgba(track_col)
+                            };
+                            Self::paint_rrect(window, bx - bar_w * 0.5, cy - bh * 0.5, bar_w, bh, bar_w * 0.5, col);
+                        }
+                    }
+                    ProgressStyle::Hearts => {
+                        // Gentle elongated wave of hearts: played accent hearts, white beating head, hollow unplayed hearts
+                        let amp = 2.3 * k;
+                        let phase = if playing && !reduce { t_now * 1.4 } else { 0.0 };
+                        let pad = 5.0 * k;
+                        let span = (w - pad * 2.0).max(1.0);
+                        let count = ((span / (12.8 * k)).floor() as usize).clamp(18, 30);
+                        let head_idx = (frac * (count.saturating_sub(1) as f32)).round() as usize;
+                        let hb = if playing && !reduce {
+                            let ph = (t_now * 1.25).fract();
+                            let lub = (-(ph - 0.12).powi(2) / 0.0035).exp();
+                            let dub = 0.65 * (-(ph - 0.28).powi(2) / 0.0040).exp();
+                            (lub + dub).min(1.0)
+                        } else {
+                            0.0
+                        };
+                        let base_a = (track_col & 0xff) as f32 / 255.0;
+                        let outline_col = Self::color_alpha(track_col, base_a.max(0.32));
+                        let stroke = (1.0 * k).max(0.85);
+                        for i in 0..count {
+                            let u = if count > 1 { i as f32 / (count - 1) as f32 } else { 0.0 };
+                            let cx = x0 + pad + u * span;
+                            let y = cy + waveform::hearts_wave(u, phase) * amp;
+                            if i < head_idx {
+                                Self::paint_heart(window, cx, y, 7.2 * k, rgba(fill_col));
+                            } else if i == head_idx {
+                                let white_sz = (9.6 + 2.2 * hb + if hovered { 0.8 } else { 0.0 }) * k;
+                                if hb > 0.05 {
+                                    Self::paint_circle(window, cx, y, white_sz * 0.72, rgba(0xffffff00 | ((hb * 42.0).round() as u32)));
+                                }
+                                Self::paint_heart(window, cx, y, white_sz, rgba(0xf4f4f7ff));
+                            } else {
+                                Self::paint_heart_outline(window, cx, y, 7.0 * k, stroke, outline_col);
+                            }
+                        }
+                    }
+                }
+            },
+        )
+        .absolute()
+        .size_full()
+    }
+
     /// Solid filled geometric transport glyph matching the reference player 1-to-1.
     fn transport_glyph(kind: u8, sz: f32, color: u32) -> impl IntoElement {
         canvas(
@@ -2969,32 +3390,27 @@ impl IslandView {
                     .child(
                         div()
                             .id("seek")
-                            .h(px(14.0 * k))
+                            .h(px(18.0 * k))
                             .w_full()
                             .flex()
                             .items_center()
                             .cursor_pointer()
                             .relative()
-                            .child(canvas(move |b, _, _| seek_b.set(b), |_, _, _, _| {}).absolute().size_full())
-                            .child(
-                                div()
-                                    .h(px(seek_h))
-                                    .w_full()
-                                    .rounded_full()
-                                    .bg(rgba(track_col))
-                                    .relative()
-                                    .child(div().h_full().w(relative(shown_frac)).rounded_full().bg(rgba(seek_fill_col)))
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .left(relative(shown_frac))
-                                            .top(px((seek_h - 7.0 * k) * 0.5))
-                                            .ml(px(-3.5 * k))
-                                            .size(px(7.0 * k))
-                                            .rounded_full()
-                                            .bg(rgba(seek_fill_col)),
-                                    ),
-                            )
+                            .child(self.seekbar_canvas(
+                                seek_b,
+                                self.settings.progress_style,
+                                shown_frac,
+                                row.playing,
+                                play_v,
+                                now,
+                                seek_h,
+                                self.seek_hover.is_some() || self.drag_seek.is_some(),
+                                seek_fill_col,
+                                track_col,
+                                row.title.clone(),
+                                row.artist.clone(),
+                                row.duration,
+                            ))
                             .children(hover_tip)
                             .on_hover(cx.listener(|this, inside: &bool, _, cx| {
                                 if !*inside && this.seek_hover.is_some() {
@@ -4034,6 +4450,7 @@ impl IslandView {
                 },
             ));
         let mut idle_row = div()
+            .w_full()
             .flex()
             .flex_row()
             .items_center()
@@ -4061,6 +4478,45 @@ impl IslandView {
                 },
             ));
         }
+        // In the gap between Idle chips and Sound: cycles through the Music progress-bar styles.
+        let pstyle = s.progress_style;
+        let pstyle_label = match pstyle {
+            ProgressStyle::Wave => self.tr("Wave"),
+            ProgressStyle::Pixels => self.tr("Pixels"),
+            ProgressStyle::Comet => self.tr("Comet"),
+            ProgressStyle::SongShape => self.tr("Song shape"),
+            ProgressStyle::Simple => self.tr("Simple"),
+            ProgressStyle::Hearts => self.tr("Hearts"),
+        };
+        idle_row = idle_row.child(
+            div()
+                .id("music-progress-style")
+                .ml_auto()
+                .flex_shrink_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0 * k))
+                .px(px(6.0 * k))
+                .py(px(2.5 * k))
+                .rounded_md()
+                .cursor_pointer()
+                .bg(rgba(p.chip_off_bg))
+                .hover(move |st| st.bg(rgba(p.hover)))
+                .child(Self::wave_chip_icon(11.0 * k, p.text))
+                .child(
+                    div()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(10.5 * k))
+                        .text_color(rgb(p.text))
+                        .child(pstyle_label),
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.edit(window, cx, |s| s.progress_style = s.progress_style.next());
+                })),
+        );
         // At the row's right end: on when highlighted, like the choices beside it.
         let sound = s.notification_sound;
         idle_row = idle_row.child(
@@ -5758,7 +6214,27 @@ impl Render for IslandView {
             && !self.osd_active(now)
             && self.music_mini_active(now)
             && self.current_row().is_some_and(|r| r.playing);
+        let seek_style = self.settings.progress_style;
+        let music_open_playing = p > 0.5
+            && self.island.tab() == Tab::Music
+            && self.current_row().is_some_and(|r| r.playing);
+        let beat_on = music_open_playing && seek_style == ProgressStyle::Comet && !self.settings.reduce_motion;
+        if beat_on {
+            win::volume::keep_beat_alive();
+        }
+        let beat_dt = if self.last_beat_t > 0.0 { (now - self.last_beat_t).clamp(0.0, 0.1) as f32 } else { 0.016 };
+        self.last_beat_t = now;
+        let beat_peak = if beat_on { win::volume::audio_peak() } else { 0.0 };
+        self.beat_pulse = self.beat.update(beat_peak, beat_dt);
+        let seek_anim = !self.settings.reduce_motion
+            && music_open_playing
+            && matches!(
+                seek_style,
+                ProgressStyle::Wave | ProgressStyle::Pixels | ProgressStyle::Comet | ProgressStyle::Hearts
+            );
         self.animating = eq_active
+            || seek_anim
+            || self.beat_pulse > 0.005
             || !(self.open.done(now)
                 && self.peek.done(now)
                 && self.mini.done(now)

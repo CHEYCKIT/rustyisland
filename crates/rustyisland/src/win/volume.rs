@@ -4,12 +4,15 @@
 
 #![allow(non_snake_case)]
 
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
+    IAudioMeterInformation,
 };
 use windows::Win32::Media::Audio::{
     AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, EDataFlow, ERole, IMMDeviceEnumerator, IMMNotificationClient,
@@ -23,6 +26,43 @@ use super::{Event, Tx};
 /// Marks writes originating from our own in-island controls so `OnNotify` ignores their echo.
 const OWN_CONTEXT: GUID = GUID::from_u128(0x6d2f_8c41_3a19_4e7b_9b52_1c40_e8a3_71d2);
 const BURST: Duration = Duration::from_millis(150);
+
+static AUDIO_PEAK_BITS: AtomicU32 = AtomicU32::new(0);
+static BEAT_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+static WAKE_TX: OnceLock<Mutex<Option<Sender<Msg>>>> = OnceLock::new();
+
+fn beat_clock_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+fn beat_active() -> bool {
+    beat_clock_ms() < BEAT_UNTIL_MS.load(Ordering::Relaxed)
+}
+
+/// Extends Core Audio peak metering for 300 ms while the Comet seekbar is visible and playing.
+/// Automatically goes idle (0 % CPU) as soon as callers stop renewing the lease.
+pub fn keep_beat_alive() {
+    let now = beat_clock_ms();
+    let was_active = now < BEAT_UNTIL_MS.swap(now + 300, Ordering::Relaxed);
+    if !was_active {
+        if let Some(m) = WAKE_TX.get() {
+            if let Ok(guard) = m.lock() {
+                if let Some(tx) = guard.as_ref() {
+                    let _ = tx.send(Msg::Wake);
+                }
+            }
+        }
+    }
+}
+
+/// Latest default render endpoint peak level (`0.0..=1.0`), or `0.0` while metering is idle.
+pub fn audio_peak() -> f32 {
+    if !beat_active() {
+        return 0.0;
+    }
+    f32::from_bits(AUDIO_PEAK_BITS.load(Ordering::Relaxed))
+}
 
 fn endpoint() -> Option<IAudioEndpointVolume> {
     unsafe {
@@ -56,6 +96,7 @@ pub fn set_mute(muted: bool) {
 enum Msg {
     Devices,
     Level { volume: f32, muted: bool },
+    Wake,
 }
 
 #[implement(IMMNotificationClient)]
@@ -110,6 +151,7 @@ impl IAudioEndpointVolumeCallback_Impl for VolumeEvents_Impl {
 
 struct Attached {
     ep: IAudioEndpointVolume,
+    meter: Option<IAudioMeterInformation>,
     cb: IAudioEndpointVolumeCallback,
 }
 
@@ -118,9 +160,10 @@ impl Attached {
         unsafe {
             let device = en.GetDefaultAudioEndpoint(eRender, eMultimedia).ok()?;
             let ep = device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok()?;
+            let meter = device.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None).ok();
             let cb: IAudioEndpointVolumeCallback = VolumeEvents { tx: tx.clone() }.into();
             let _ = ep.RegisterControlChangeNotify(&cb);
-            Some(Self { ep, cb })
+            Some(Self { ep, meter, cb })
         }
     }
 
@@ -130,6 +173,14 @@ impl Attached {
             let m = self.ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
             (v, m)
         }
+    }
+
+    fn peak(&self) -> f32 {
+        self.meter
+            .as_ref()
+            .and_then(|m| unsafe { m.GetPeakValue().ok() })
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0)
     }
 }
 
@@ -154,6 +205,10 @@ fn run(out: EventTx) {
         return;
     };
     let (tx, rx): (Sender<Msg>, Receiver<Msg>) = mpsc::channel();
+    *WAKE_TX
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
     let events: IMMNotificationClient = DeviceEvents { tx: tx.clone() }.into();
     let _ = unsafe { en.RegisterEndpointNotificationCallback(&events) };
 
@@ -172,12 +227,28 @@ fn run(out: EventTx) {
     loop {
         // The audio service is not always up when the island starts at sign-in; an unattached
         // watcher would never see a volume change again, so keep retrying until it sticks.
-        let msg = if attached.is_some() {
-            match rx.recv() {
-                Ok(m) => m,
-                Err(_) => break,
+        let msg = if let Some(a) = attached.as_ref() {
+            if beat_active() {
+                AUDIO_PEAK_BITS.store(a.peak().to_bits(), Ordering::Relaxed);
+                match rx.recv_timeout(Duration::from_millis(16)) {
+                    Ok(m) => m,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if !beat_active() {
+                            AUDIO_PEAK_BITS.store(0, Ordering::Relaxed);
+                        }
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                AUDIO_PEAK_BITS.store(0, Ordering::Relaxed);
+                match rx.recv() {
+                    Ok(m) => m,
+                    Err(_) => break,
+                }
             }
         } else {
+            AUDIO_PEAK_BITS.store(0, Ordering::Relaxed);
             match rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(m) => m,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -216,8 +287,13 @@ fn run(out: EventTx) {
                     }
                 }
             }
+            Msg::Wake => {}
         }
     }
+    if let Some(m) = WAKE_TX.get() {
+        *m.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    AUDIO_PEAK_BITS.store(0, Ordering::Relaxed);
     drop(attached.take());
     unsafe {
         let _ = en.UnregisterEndpointNotificationCallback(&events);
