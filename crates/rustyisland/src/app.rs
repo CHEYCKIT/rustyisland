@@ -3371,7 +3371,7 @@ impl IslandView {
             .flex_none()
             .flex()
             .flex_row()
-            .justify_end()
+            .justify_start()
             .child(self.chip_c("notif-clear", self.tr("Clear all"), false, cx, |t, _, cx| t.clear_notifs(cx)));
         div()
             .flex_1()
