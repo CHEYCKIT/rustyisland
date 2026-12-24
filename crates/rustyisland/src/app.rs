@@ -606,7 +606,7 @@ struct IslandView {
     animating: bool,
     last_clock_tick: f64,
     last_timer_tick: f64,
-    region: [i32; 8],
+    region: [i32; 7],
     ui_font: SharedString,
     display_font: SharedString,
     mono_font: SharedString,
@@ -904,7 +904,7 @@ impl IslandView {
             animating: false,
             last_clock_tick: 0.0,
             last_timer_tick: 0.0,
-            region: [i32::MIN; 8],
+            region: [i32::MIN; 7],
             ui_font,
             display_font,
             mono_font,
@@ -1005,7 +1005,7 @@ impl IslandView {
         }
         let mut changed = self.drain(now, window, cx);
         if self.place_window(cx) {
-            self.region = [i32::MIN; 8];
+            self.region = [i32::MIN; 7];
             changed = true;
         }
 
@@ -1085,26 +1085,15 @@ impl IslandView {
             }
         }
 
-        // The window region is the only thing clipping clicks to the silhouette; a lost SetWindowRgn
-        // leaves dead spots that used to need a restart. Re-assert it once a second while on screen —
-        // idempotent, and bRedraw = false means no repaint is forced.
+        // The stored shape is the only thing a click can land outside of (#23); re-assert it once a second
+        // while on screen in case anything else has touched the window's GDI region in the meantime.
         if self.island.visible() && now - self.last_region > 1.0 {
             self.last_region = now;
             if let Some((h, key)) = self.region_target(now) {
                 self.region = key;
                 let hwnd_val = h.0 as isize;
                 cx.spawn(async move |_, _| {
-                    win::window::set_region(
-                        HWND(hwnd_val as *mut _),
-                        key[0],
-                        key[1],
-                        key[2],
-                        key[3],
-                        key[4],
-                        key[5],
-                        key[6],
-                        key[7],
-                    );
+                    win::window::set_shape(HWND(hwnd_val as *mut _), key[0], key[1], key[2], key[3], key[4], key[5], key[6]);
                 })
                 .detach();
             }
@@ -1845,8 +1834,8 @@ impl IslandView {
         self.live(now, false)
     }
 
-    /// The window region the island wants right now — same math render() uses — as `(hwnd, key, coords)`.
-    fn region_target(&self, now: f64) -> Option<(HWND, [i32; 8])> {
+    /// The shape the island wants right now — same math render() uses — as `(hwnd, key, coords)`.
+    fn region_target(&self, now: f64) -> Option<(HWND, [i32; 7])> {
         let h = self.hwnd?;
         let l = self.live_layout(now);
         let scale = self.scale;
@@ -1864,19 +1853,7 @@ impl IslandView {
         let y0 = ((r.y * scale).round() as i32).clamp(0, max_h);
         let x1 = ((r.right() * scale).round() as i32).clamp(x0, max_w);
         let y1 = ((r.bottom() * scale).round() as i32).clamp(y0, max_h);
-        Some((h, [x0, y0, x1, y1, rt, rb, ear_px, self.region_soft(now)]))
-    }
-
-    /// The region's slack past the drawn shape. None while the cover wash is up: it is a plain rectangle that only
-    /// the region gives its shape.
-    fn region_soft(&self, now: f64) -> i32 {
-        let p = self.open.value(now) as f32;
-        let alpha = ((p - 0.45) / 0.45).clamp(0.0, 1.0) * self.blur_anim.value(now).clamp(0.0, 1.0) as f32;
-        let wash = p > 0.5
-            && self.island.tab() == Tab::Music
-            && alpha > 0.005
-            && self.current_row().is_some_and(|r| r.blur.is_some());
-        if wash { 0 } else { 1 }
+        Some((h, [x0, y0, x1, y1, rt, rb, ear_px]))
     }
 
     fn on_screen(l: &Layout, r: RectF) -> RectF {
@@ -1911,7 +1888,7 @@ impl IslandView {
             self.settings.pill_gap,
             self.monitor,
         );
-        self.region = [i32::MIN; 8];
+        self.region = [i32::MIN; 7];
         self.pending_place = None;
         self.place_window(cx);
         if let Some(h) = self.hwnd {
@@ -1944,7 +1921,7 @@ impl IslandView {
                 if this.pending_place == Some(target) {
                     this.pending_place = None;
                 }
-                this.region = [i32::MIN; 8];
+                this.region = [i32::MIN; 7];
                 cx.notify();
             });
         })
@@ -1988,7 +1965,7 @@ impl IslandView {
                 self.settings.pill_gap,
                 self.monitor,
             );
-            self.region = [i32::MIN; 8];
+            self.region = [i32::MIN; 7];
             self.pending_place = None;
             self.place_window(cx);
             let oh_to = (self.open_height_now() * self.layout.scale) as f64;
@@ -2034,7 +2011,7 @@ impl IslandView {
             return;
         }
         self.applied_backdrop = Some(backdrop);
-        self.region = [i32::MIN; 8];
+        self.region = [i32::MIN; 7];
         if backdrop == Backdrop::Solid {
             self.glass.stop();
         } else if self.glass.is_on() {
@@ -2077,9 +2054,9 @@ impl IslandView {
         self.inset_glass_shape(l.closed, geometry::radii(&l, 0.0, l.closed))
     }
 
-    /// The notch-ear option for `rf-glass`, the same curve the window region cuts: `[size, top]` in device px,
+    /// The notch-ear option for `rf-glass`, the same curve the island's own shape has: `[size, top]` in device px,
     /// `top` the y of the shape's visible top edge from the client area's top. `None` when the shape has no ears
-    /// (pill style, a round top, or too small to see) — exactly when `set_region` draws none.
+    /// (pill style, a round top, or too small to see) — exactly when `set_shape` is given none.
     fn glass_ear(&self, r: RectF, top_radius: f32) -> Option<[f32; 2]> {
         let scale = self.scale;
         let ear = geometry::notch_ear(self.settings.style, self.layout.scale, r);
@@ -2109,7 +2086,7 @@ impl IslandView {
                     let was = t.glass.running();
                     let poll = t.glass.poll();
                     if was != t.glass.running() || poll == Poll::Failed {
-                        t.region = [i32::MIN; 8];
+                        t.region = [i32::MIN; 7];
                         cx.notify();
                     }
                     !matches!(poll, Poll::Stop | Poll::Failed)
@@ -5780,7 +5757,7 @@ impl Render for IslandView {
         if !shown_now {
             if let Some(h) = self.hwnd {
                 if self.region[0] != -1 {
-                    self.region = [-1, 0, 0, 0, 0, 0, 0, 0];
+                    self.region = [-1, 0, 0, 0, 0, 0, 0];
                     let hwnd_val = h.0 as isize;
                     cx.spawn(async move |_, _| {
                         win::window::clear_region(HWND(hwnd_val as *mut _));
@@ -5808,29 +5785,18 @@ impl Render for IslandView {
         if let Some(h) = self.hwnd {
             let max_w = (l.window.w * scale).round() as i32;
             let max_h = (l.window.h * scale).round() as i32;
-            // The shape itself; set_region adds the slack that keeps the drawn edge smooth.
             let x0 = ((r.x * scale).round() as i32).clamp(0, max_w);
             let y0 = ((r.y * scale).round() as i32).clamp(0, max_h);
             let x1 = ((r.right() * scale).round() as i32).clamp(x0, max_w);
             let y1 = ((r.bottom() * scale).round() as i32).clamp(y0, max_h);
-            let soft = self.region_soft(now);
-            let key = [x0, y0, x1, y1, rt, rb, ear_px, soft];
+            let key = [x0, y0, x1, y1, rt, rb, ear_px];
             if key != self.region {
                 self.region = key;
                 let hwnd_val = h.0 as isize;
-                // Update window region off the synchronous render pass with bRedraw=false.
+                // Off the synchronous render pass: updates the shape a click can land outside of (#23), never
+                // what is drawn, which DirectComposition's own alpha governs on its own with no clipping at all.
                 cx.spawn(async move |_, _| {
-                    win::window::set_region(
-                        HWND(hwnd_val as *mut _),
-                        x0,
-                        y0,
-                        x1,
-                        y1,
-                        rt,
-                        rb,
-                        ear_px,
-                        soft,
-                    );
+                    win::window::set_shape(HWND(hwnd_val as *mut _), x0, y0, x1, y1, rt, rb, ear_px);
                 })
                 .detach();
             }

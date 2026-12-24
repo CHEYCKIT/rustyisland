@@ -12,23 +12,31 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, CombineRgn, CreateEllipticRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, HRGN,
-    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow, OffsetRgn, RGN_AND,
-    RGN_DIFF, RGN_OR,
+    ClientToScreen, CreateRectRgn, DeleteObject, GetMonitorInfoW, HRGN, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+    MONITORINFO, MonitorFromPoint, MonitorFromWindow, ScreenToClient,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DROPSHADOW, CallWindowProcW, DefWindowProcW, GCL_STYLE, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC, GetClassLongPtrW,
     GetClassNameW, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IsWindowVisible, MA_NOACTIVATE, MINMAXINFO,
-    SC_MINIMIZE, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-    SWP_NOZORDER, SetClassLongPtrW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WM_GETMINMAXINFO, WM_MOUSEACTIVATE,
-    WM_NCCALCSIZE, WM_NCDESTROY, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING, WNDPROC, WindowFromPoint, WS_CAPTION, WS_CLIPSIBLINGS,
+    HTTRANSPARENT, SC_MINIMIZE, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSIZE, SWP_NOZORDER, SetClassLongPtrW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WM_GETMINMAXINFO,
+    WM_MOUSEACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING, WNDPROC, WindowFromPoint,
+    WS_CAPTION, WS_CLIPSIBLINGS,
     WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
     WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
+use island_core::shape::Shape;
+
 static FOCUSABLE: AtomicBool = AtomicBool::new(false);
 static PREV_PROCS: Mutex<Vec<(isize, isize)>> = Mutex::new(Vec::new());
+
+/// The island's shape in client px, for hit-testing only (#23): what is actually drawn is the DirectComposition swap
+/// chain's own alpha, already anti-aliased by the GPU, and never clipped by a 1-bit GDI region again. A click on a
+/// transparent pixel outside this shape must still reach the window below, so `WM_NCHITTEST` answers `HTTRANSPARENT`
+/// for it there instead. The point-in-shape math itself lives in `island-core::shape`, where it is tested on Linux.
+static SHAPES: Mutex<Vec<(isize, Shape)>> = Mutex::new(Vec::new());
 
 // windows-rs binds SetWindowRgn as returning i32, truncating the previous region's HRGN — the
 // handle the caller owns and must delete. Declared correctly here: a leaked HRGN per call
@@ -61,6 +69,21 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         WM_WINDOWPOSCHANGING => return LRESULT(0),
         // Prevent the overlay from being minimized into a stub.
         WM_SYSCOMMAND if (wp.0 & 0xFFF0) == SC_MINIMIZE as usize => return LRESULT(0),
+        // A click outside the island's own rounded shape (its transparent corners and, between notch ears, the
+        // gap above it) falls through to whatever is beneath it (#23): nothing but DirectComposition's own alpha
+        // clips what is drawn any more, so this is now the only thing standing in for the old region's edge.
+        WM_NCHITTEST => {
+            let mut pt = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
+            let inside = unsafe {
+                let _ = ScreenToClient(hwnd, &mut pt);
+                SHAPES.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(h, _)| *h == hwnd.0 as isize).is_some_and(
+                    |(_, s)| s.contains(pt.x, pt.y),
+                )
+            };
+            if !inside {
+                return LRESULT(HTTRANSPARENT as isize);
+            }
+        }
         // Keep clicks from stealing focus from the foreground app (except while typing in clipboard search).
         WM_MOUSEACTIVATE if !FOCUSABLE.load(Ordering::Relaxed) => {
             return LRESULT(MA_NOACTIVATE as isize);
@@ -73,6 +96,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
     };
     if msg == WM_NCDESTROY {
         PREV_PROCS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, _)| *h != key);
+        SHAPES.lock().unwrap_or_else(|e| e.into_inner()).retain(|(h, _)| *h != key);
     }
     unsafe { CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(prev), hwnd, msg, wp, lp) }
 }
@@ -188,70 +212,32 @@ pub fn cover_at(x: i32, y: i32, own: HWND) -> Option<(HWND, String, bool)> {
     }
 }
 
-/// Clips the window to the island's exact rounded shape (physical px, client coordinates).
-/// When `ear > 0 && top == 0`, adds outward-flared concave top-left & top-right notch ears.
-/// Uses `bRedraw = false` so setting the region never forces synchronous GDI repaints while animating or typing.
-pub fn set_region(hwnd: HWND, x0: i32, y0: i32, x1: i32, y1: i32, top: i32, bottom: i32, ear: i32, soft: i32) {
-    // A region is one bit per pixel. `soft` px of slack outside the shape leaves the anti-aliased edge that the glass
-    // and the tint draw, so the region no longer cuts it into stairs (#23).
-    let (x0, x1, y1) = (x0 - soft, x1 + soft, y1 + soft);
-    let y0 = if top > 0 { y0 - soft } else { y0 };
-    let grow = |r: i32| if r > 0 { r + soft } else { 0 };
-    let (top, bottom) = (grow(top), grow(bottom));
-    unsafe {
-        let w = (x1 - x0).max(1);
-        let h = (y1 - y0).max(1);
-        let mid = y0 + h / 2;
-        let cap = |r: i32| r.clamp(0, h / 2).min(w / 2);
-        let (top, bottom) = (cap(top), cap(bottom));
-        let part = |radius: i32, ya: i32, yb: i32| -> HRGN {
-            let round = if radius > 0 {
-                CreateRoundRectRgn(x0, y0, x1, y1, radius * 2, radius * 2)
-            } else {
-                CreateRectRgn(x0, y0, x1, y1)
-            };
-            let slab = CreateRectRgn(x0, ya, x1, yb);
-            let _ = CombineRgn(Some(round), Some(round), Some(slab), RGN_AND);
-            let _ = DeleteObject(slab.into());
-            round
-        };
-        let upper = part(top, y0, mid);
-        let lower = part(bottom, mid, y1);
-        let _ = CombineRgn(Some(upper), Some(upper), Some(lower), RGN_OR);
-        let _ = DeleteObject(lower.into());
-        if ear > 0 && top == 0 {
-            // the body's edges before the slack, which the curves hang from
-            let (bx0, bx1) = (x0 + soft, x1 - soft);
-            let bite = ear - soft;
-            let ear_l = CreateRectRgn(bx0 - ear - soft, y0, bx0 + 1, y0 + ear + soft);
-            let cut_l = CreateEllipticRgn(bx0 - ear - bite, y0 + soft, bx0 - ear + bite, y0 + ear + bite);
-            let _ = CombineRgn(Some(ear_l), Some(ear_l), Some(cut_l), RGN_DIFF);
-            let _ = DeleteObject(cut_l.into());
-            let _ = CombineRgn(Some(upper), Some(upper), Some(ear_l), RGN_OR);
-            let _ = DeleteObject(ear_l.into());
+/// Sets the island's exact rounded shape (physical px, client coordinates) for hit-testing (#23): what is drawn is
+/// never clipped to it — DirectComposition's own, already anti-aliased alpha decides that on its own. Clears any
+/// GDI region `clear_region` may have left, so the drawn pixels are shown exactly as rendered, right up to the
+/// transparent edge. When `ear > 0 && top == 0`, the shape flares into outward concave top-left & top-right notch
+/// ears.
+pub fn set_shape(hwnd: HWND, x0: i32, y0: i32, x1: i32, y1: i32, top: i32, bottom: i32, ear: i32) {
+    let (dx, dy) = client_origin_in_window(hwnd);
+    let shape = Shape { x0: x0 + dx, y0: y0 + dy, x1: x1 + dx, y1: y1 + dy, top, bottom, ear };
+    let mut shapes = SHAPES.lock().unwrap_or_else(|e| e.into_inner());
+    match shapes.iter_mut().find(|(h, _)| *h == hwnd.0 as isize) {
+        Some((_, s)) => *s = shape,
+        None => shapes.push((hwnd.0 as isize, shape)),
+    }
+    drop(shapes);
+    clear_gdi_region(hwnd);
+}
 
-            let ear_r = CreateRectRgn(bx1 - 1, y0, bx1 + ear + soft, y0 + ear + soft);
-            let cut_r = CreateEllipticRgn(bx1 + ear - bite, y0 + soft, bx1 + ear + bite, y0 + ear + bite);
-            let _ = CombineRgn(Some(ear_r), Some(ear_r), Some(cut_r), RGN_DIFF);
-            let _ = DeleteObject(cut_r.into());
-            let _ = CombineRgn(Some(upper), Some(upper), Some(ear_r), RGN_OR);
-            let _ = DeleteObject(ear_r.into());
-        }
-        let (dx, dy) = client_origin_in_window(hwnd);
-        if dx != 0 || dy != 0 {
-            let _ = OffsetRgn(upper, dx, dy);
-        }
-        // The window owns the new region; the returned handle is the previous one, ours to delete —
-        // leaking it exhausts the GDI table over days of animating and SetWindowRgn starts failing,
-        // leaving a stale region that makes parts of the island unclickable until restart.
-        // A NULL return can also mean "no previous region", so only a set last-error is a failure:
-        // deleting `upper` then would free a region the window already owns.
+/// `SetWindowRgn(hwnd, None, ...)`: nothing left clipping the window but what it draws itself.
+/// Uses `bRedraw = false` so this never forces a synchronous repaint while animating or typing.
+fn clear_gdi_region(hwnd: HWND) {
+    unsafe {
         let _ = SetLastError(WIN32_ERROR(0));
-        let prev = SetWindowRgnReal(hwnd, upper, 0);
+        let prev = SetWindowRgnReal(hwnd, HRGN::default(), 0);
         if prev.0.is_null() {
             if GetLastError().0 != 0 {
-                let _ = DeleteObject(upper.into());
-                crate::win::log::log(&format!("SetWindowRgn failed for {x0},{y0}-{x1},{y1}"));
+                crate::win::log::log("SetWindowRgn (clear) failed");
             }
         } else {
             let _ = DeleteObject(prev.into());

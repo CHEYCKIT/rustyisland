@@ -20,6 +20,7 @@ pub mod motion;
 pub mod notifications;
 pub mod portable;
 pub mod settings;
+pub mod shape;
 pub mod state;
 pub mod stopwatch;
 pub mod timer;
