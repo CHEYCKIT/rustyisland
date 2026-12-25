@@ -24,6 +24,7 @@ use thiserror::Error;
 const BUILTIN_ZH_CN: &str = include_str!("../i18n/zh-CN.toml");
 const BUILTIN_FR: &str = include_str!("../i18n/fr.toml");
 const BUILTIN_TR: &str = include_str!("../i18n/tr.toml");
+const BUILTIN_VI: &str = include_str!("../i18n/vi.toml");
 
 /// The language file a locale code (what rustyfiles passes as `--lang`: "fr-FR", "zh-CN", "tr", "de-DE", ...) is read from:
 /// the part before the dash, lower case, with every Chinese locale on `zh-CN`. `"system"`/empty is not a locale (see `code_for_langid`).
@@ -43,6 +44,7 @@ pub fn builtin_for(code: &str) -> Option<Catalog> {
         "zh-CN" => BUILTIN_ZH_CN,
         "fr" => BUILTIN_FR,
         "tr" => BUILTIN_TR,
+        "vi" => BUILTIN_VI,
         _ => return None,
     };
     Some(Catalog::from_toml(text).unwrap_or_default())
@@ -54,6 +56,7 @@ pub fn code_for_langid(id: u16) -> &'static str {
         0x04 => "zh-CN",
         0x0c => "fr",
         0x1f => "tr",
+        0x2a => "vi",
         0x07 => "de",
         0x0a => "es",
         0x10 => "it",
@@ -348,13 +351,16 @@ mod tests {
         assert_eq!(code_for_langid(0x0804), "zh-CN");
         assert!(builtin_for("fr-FR").is_some_and(|c| c.tr("Today") == "Aujourd'hui"));
         assert!(builtin_for("tr").is_some_and(|c| c.tr("Today") == "Bugün"));
+        assert_eq!(file_stem("vi-VN"), "vi");
+        assert_eq!(code_for_langid(0x042a), "vi");
+        assert!(builtin_for("vi-VN").is_some_and(|c| c.tr("Today") == "Hôm nay"));
         assert!(builtin_for("de-DE").is_none());
     }
 
     #[test]
     fn every_builtin_language_keeps_the_placeholders() {
         let en = Catalog::builtin_zh_cn();
-        for code in ["fr", "tr"] {
+        for code in ["fr", "tr", "vi"] {
             let c = builtin_for(code).unwrap();
             assert_eq!(c.len(), en.len(), "{code} misses keys");
             for k in en.keys() {
