@@ -10,8 +10,9 @@ island-core = { path = "../island-core" }
 
 [target.'cfg(windows)'.dependencies]
 gpui-kit = "1.0.0"
-# HyperGlass: rustyfiles' live glass engine (no GPUI in it), the same revision HyperTask uses
-rf-glass = { git = "https://github.com/CHEYCKIT/rustyfiles", rev = "d810b8b8cb2711df76b5673610223cee6182f787" }
+# HyperGlass: rustyfiles' live glass engine (no GPUI in it). notch_ear (PR #4778) is upstream now, so this points at the real
+# repository's main instead of our own fork.
+rf-glass = { git = "https://github.com/gelenmedya/rustyfiles", rev = "90881395" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp", "ico"] }
 raw-window-handle = "0.6"
 windows-core = "0.62"
