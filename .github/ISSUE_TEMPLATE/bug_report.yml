@@ -1,0 +1,56 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in rustyisland
+title: "[BUG] "
+type: Bug
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Describe the bug
+      description: A clear and concise description of what the bug is.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Steps to reproduce the behavior.
+      placeholder: |
+        1. Open rustyisland
+        2. Hover / click on '...'
+        3. See error
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: A clear and concise description of what you expected to happen.
+    validations:
+      required: false
+
+  - type: input
+    id: windows_version
+    attributes:
+      label: Windows Version & Display Scaling
+      placeholder: "e.g. Windows 11 24H2, 100% / 125% scaling"
+    validations:
+      required: true
+
+  - type: input
+    id: app_version
+    attributes:
+      label: rustyisland Version
+      placeholder: "e.g. v0.7.2 (Portable / Installed)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Logs / Screenshots / Additional context
+      description: Attach screenshots, logs, or any other relevant context here.
+    validations:
+      required: false
