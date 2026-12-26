@@ -135,6 +135,294 @@ impl AutoPause {
     }
 }
 
+/// A desktop media/video player detected via its window title and Core Audio session when it does not expose GSMTC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DesktopPlayer {
+    /// Lowercase executable filename (e.g. `"vlc.exe"`).
+    pub exe: &'static str,
+    /// Human-readable player name shown as the artist/source label (e.g. `"VLC"`).
+    pub display_name: &'static str,
+    /// Window title suffixes to strip (longest / most-specific first).
+    pub suffixes: &'static [&'static str],
+    /// Exact case-insensitive titles indicating no media is loaded.
+    pub idle_titles: &'static [&'static str],
+    /// Optional keyword for stripping/detecting localized player titles (e.g. `"vlc"` for French/Turkish VLC).
+    pub localized_keyword: Option<&'static str>,
+}
+
+/// Known desktop video/media players that commonly lack native Windows GSMTC integration.
+pub const DESKTOP_PLAYERS: &[DesktopPlayer] = &[
+    DesktopPlayer {
+        exe: "vlc.exe",
+        display_name: "VLC",
+        suffixes: &[" - VLC media player", " - VLC"],
+        idle_titles: &["VLC media player", "VLC"],
+        localized_keyword: Some("vlc"),
+    },
+    DesktopPlayer {
+        exe: "mpc-hc.exe",
+        display_name: "MPC-HC",
+        suffixes: &[" - Media Player Classic Home Cinema", " - MPC-HC"],
+        idle_titles: &["Media Player Classic Home Cinema", "MPC-HC"],
+        localized_keyword: None,
+    },
+    DesktopPlayer {
+        exe: "mpc-hc64.exe",
+        display_name: "MPC-HC",
+        suffixes: &[" - Media Player Classic Home Cinema", " - MPC-HC"],
+        idle_titles: &["Media Player Classic Home Cinema", "MPC-HC"],
+        localized_keyword: None,
+    },
+    DesktopPlayer {
+        exe: "mpc-be.exe",
+        display_name: "MPC-BE",
+        suffixes: &[" - Media Player Classic - BE", " - MPC-BE x64", " - MPC-BE"],
+        idle_titles: &["Media Player Classic - BE", "MPC-BE x64", "MPC-BE"],
+        localized_keyword: None,
+    },
+    DesktopPlayer {
+        exe: "mpc-be64.exe",
+        display_name: "MPC-BE",
+        suffixes: &[" - Media Player Classic - BE", " - MPC-BE x64", " - MPC-BE"],
+        idle_titles: &["Media Player Classic - BE", "MPC-BE x64", "MPC-BE"],
+        localized_keyword: None,
+    },
+    DesktopPlayer {
+        exe: "potplayermini64.exe",
+        display_name: "PotPlayer",
+        suffixes: &[" - PotPlayer Mini", " - PotPlayer64", " - PotPlayer"],
+        idle_titles: &["PotPlayer", "PotPlayer64", "PotPlayer Mini"],
+        localized_keyword: None,
+    },
+    DesktopPlayer {
+        exe: "potplayermini.exe",
+        display_name: "PotPlayer",
+        suffixes: &[" - PotPlayer Mini", " - PotPlayer64", " - PotPlayer"],
+        idle_titles: &["PotPlayer", "PotPlayer64", "PotPlayer Mini"],
+        localized_keyword: None,
+    },
+    DesktopPlayer {
+        exe: "potplayer64.exe",
+        display_name: "PotPlayer",
+        suffixes: &[" - PotPlayer Mini", " - PotPlayer64", " - PotPlayer"],
+        idle_titles: &["PotPlayer", "PotPlayer64", "PotPlayer Mini"],
+        localized_keyword: None,
+    },
+    DesktopPlayer {
+        exe: "potplayer.exe",
+        display_name: "PotPlayer",
+        suffixes: &[" - PotPlayer Mini", " - PotPlayer64", " - PotPlayer"],
+        idle_titles: &["PotPlayer", "PotPlayer64", "PotPlayer Mini"],
+        localized_keyword: None,
+    },
+    DesktopPlayer {
+        exe: "mpv.exe",
+        display_name: "mpv",
+        suffixes: &[" - mpv"],
+        idle_titles: &["mpv", "No file"],
+        localized_keyword: None,
+    },
+    DesktopPlayer {
+        exe: "mpvnet.exe",
+        display_name: "mpv.net",
+        suffixes: &[" - mpv.net", " - mpv"],
+        idle_titles: &["mpv.net", "mpv", "No file"],
+        localized_keyword: None,
+    },
+    DesktopPlayer {
+        exe: "kmplayer.exe",
+        display_name: "KMPlayer",
+        suffixes: &[" - KMPlayer 64X", " - The KMPlayer", " - KMPlayer"],
+        idle_titles: &["KMPlayer", "The KMPlayer", "KMPlayer 64X"],
+        localized_keyword: None,
+    },
+    DesktopPlayer {
+        exe: "kmplayer64.exe",
+        display_name: "KMPlayer",
+        suffixes: &[" - KMPlayer 64X", " - The KMPlayer", " - KMPlayer"],
+        idle_titles: &["KMPlayer", "The KMPlayer", "KMPlayer 64X"],
+        localized_keyword: None,
+    },
+    DesktopPlayer {
+        exe: "gom.exe",
+        display_name: "GOM Player",
+        suffixes: &[" - GOM Player Plus", " - GOM Player"],
+        idle_titles: &["GOM Player", "GOM Player Plus"],
+        localized_keyword: None,
+    },
+    DesktopPlayer {
+        exe: "gom64.exe",
+        display_name: "GOM Player",
+        suffixes: &[" - GOM Player Plus", " - GOM Player"],
+        idle_titles: &["GOM Player", "GOM Player Plus"],
+        localized_keyword: None,
+    },
+    DesktopPlayer {
+        exe: "smplayer.exe",
+        display_name: "SMPlayer",
+        suffixes: &[" - SMPlayer"],
+        idle_titles: &["SMPlayer"],
+        localized_keyword: None,
+    },
+    DesktopPlayer {
+        exe: "kodi.exe",
+        display_name: "Kodi",
+        suffixes: &[" - Kodi"],
+        idle_titles: &["Kodi"],
+        localized_keyword: None,
+    },
+    DesktopPlayer {
+        exe: "zplayer.exe",
+        display_name: "Zoom Player",
+        suffixes: &[" - Zoom Player"],
+        idle_titles: &["Zoom Player"],
+        localized_keyword: None,
+    },
+    DesktopPlayer {
+        exe: "bsplayer.exe",
+        display_name: "BS.Player",
+        suffixes: &[" - BS.Player"],
+        idle_titles: &["BS.Player"],
+        localized_keyword: None,
+    },
+    DesktopPlayer {
+        exe: "5kplayer.exe",
+        display_name: "5KPlayer",
+        suffixes: &[" - 5KPlayer"],
+        idle_titles: &["5KPlayer"],
+        localized_keyword: None,
+    },
+    DesktopPlayer {
+        exe: "jellyfinmediaplayer.exe",
+        display_name: "Jellyfin",
+        suffixes: &[" - Jellyfin Media Player", " - Jellyfin"],
+        idle_titles: &["Jellyfin Media Player", "Jellyfin"],
+        localized_keyword: None,
+    },
+    DesktopPlayer {
+        exe: "plex.exe",
+        display_name: "Plex",
+        suffixes: &[" - Plex HTPC", " - Plex"],
+        idle_titles: &["Plex", "Plex HTPC"],
+        localized_keyword: None,
+    },
+    DesktopPlayer {
+        exe: "plex htpc.exe",
+        display_name: "Plex",
+        suffixes: &[" - Plex HTPC", " - Plex"],
+        idle_titles: &["Plex", "Plex HTPC"],
+        localized_keyword: None,
+    },
+    DesktopPlayer {
+        exe: "stremio.exe",
+        display_name: "Stremio",
+        suffixes: &[" - Stremio"],
+        idle_titles: &["Stremio"],
+        localized_keyword: None,
+    },
+    DesktopPlayer {
+        exe: "haruna.exe",
+        display_name: "Haruna",
+        suffixes: &[" - Haruna"],
+        idle_titles: &["Haruna"],
+        localized_keyword: None,
+    },
+    DesktopPlayer {
+        exe: "celluloid.exe",
+        display_name: "Celluloid",
+        suffixes: &[" - Celluloid"],
+        idle_titles: &["Celluloid"],
+        localized_keyword: None,
+    },
+];
+
+/// Looks up a [`DesktopPlayer`] by executable filename or full path (case-insensitive).
+pub fn desktop_player(exe_name: &str) -> Option<&'static DesktopPlayer> {
+    let trimmed = exe_name.trim();
+    let base = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+    DESKTOP_PLAYERS.iter().find(|p| p.exe.eq_ignore_ascii_case(base))
+}
+
+fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    if suffix.is_empty() {
+        return Some(s);
+    }
+    let suf_low = suffix.to_lowercase();
+    for (i, _) in s.char_indices().rev() {
+        let tail_low = s[i..].to_lowercase();
+        if tail_low == suf_low {
+            return Some(&s[..i]);
+        }
+        if tail_low.len() > suf_low.len() {
+            break;
+        }
+    }
+    None
+}
+
+fn is_idle_title(player: &DesktopPlayer, title: &str) -> bool {
+    let low = title.to_lowercase();
+    player.idle_titles.iter().any(|idle| idle.to_lowercase() == low)
+}
+
+fn looks_like_windows_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))
+        || s.starts_with("\\\\")
+}
+
+/// Extracts a clean media title from a desktop player's window title, returning `None` when empty or idle.
+pub fn parse_desktop_title(player: &DesktopPlayer, window_title: &str) -> Option<String> {
+    let trimmed = window_title.trim();
+    if trimmed.is_empty() || is_idle_title(player, trimmed) {
+        return None;
+    }
+
+    let mut stripped: Option<&str> = None;
+    for suffix in player.suffixes {
+        if let Some(head) = strip_suffix_ci(trimmed, suffix) {
+            stripped = Some(head.trim());
+            break;
+        }
+    }
+
+    let clean = match stripped {
+        Some(head) => head,
+        None => match player.localized_keyword {
+            Some(kw) => {
+                if let Some((head, tail)) = trimmed.rsplit_once(" - ") {
+                    if tail.to_lowercase().contains(kw) {
+                        head.trim()
+                    } else {
+                        trimmed
+                    }
+                } else if trimmed.to_lowercase().contains(kw) {
+                    return None;
+                } else {
+                    trimmed
+                }
+            }
+            None => trimmed,
+        },
+    };
+
+    if clean.is_empty() || is_idle_title(player, clean) {
+        return None;
+    }
+
+    let title = if looks_like_windows_path(clean) {
+        clean.rsplit(['\\', '/']).next().filter(|n| !n.is_empty()).unwrap_or(clean)
+    } else {
+        clean
+    };
+    Some(title.to_string())
+}
+
+/// Whether `player` is already represented by an active Windows GSMTC session.
+pub fn matches_gsmtc(player: &DesktopPlayer, gsmtc_apps: &[String]) -> bool {
+    gsmtc_apps.iter().any(|app| names(player.exe, app) || names(player.display_name, app))
+}
+
 /// `m:ss` (or `h:mm:ss`) for the progress bar.
 pub fn clock(seconds: f64) -> String {
     let s = if seconds.is_finite() && seconds > 0.0 { seconds as u64 } else { 0 };
@@ -310,5 +598,91 @@ mod tests {
         assert_eq!(progress(30.0, 120.0), 0.25);
         assert_eq!(progress(500.0, 120.0), 1.0);
         assert_eq!(progress(5.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn desktop_player_lookup_handles_paths_and_case() {
+        assert_eq!(desktop_player("VLC.EXE").unwrap().exe, "vlc.exe");
+        assert_eq!(desktop_player(r"C:\Program Files\VideoLAN\VLC\vlc.exe").unwrap().display_name, "VLC");
+        assert_eq!(desktop_player("PotPlayerMini64.exe").unwrap().display_name, "PotPlayer");
+        assert_eq!(desktop_player("mpc-hc64.exe").unwrap().display_name, "MPC-HC");
+        assert_eq!(desktop_player("Plex HTPC.exe").unwrap().display_name, "Plex");
+        assert!(desktop_player("notepad.exe").is_none());
+    }
+
+    #[test]
+    fn parse_desktop_title_vlc_english_and_localized() {
+        let vlc = desktop_player("vlc.exe").unwrap();
+        assert_eq!(parse_desktop_title(vlc, "VLC media player"), None);
+        assert_eq!(parse_desktop_title(vlc, "VLC"), None);
+        assert_eq!(parse_desktop_title(vlc, "   "), None);
+        assert_eq!(parse_desktop_title(vlc, "Lecteur multimédia VLC"), None);
+        assert_eq!(parse_desktop_title(vlc, "VLC ortam oynatıcısı"), None);
+        assert_eq!(parse_desktop_title(vlc, "VLC 媒体播放器"), None);
+
+        assert_eq!(
+            parse_desktop_title(vlc, "Big.Buck.Bunny.mp4 - VLC media player").as_deref(),
+            Some("Big.Buck.Bunny.mp4")
+        );
+        assert_eq!(
+            parse_desktop_title(vlc, "Artist - Song.mp4 - VLC media player").as_deref(),
+            Some("Artist - Song.mp4")
+        );
+        assert_eq!(
+            parse_desktop_title(vlc, "Movie.mkv - Lecteur multimédia VLC").as_deref(),
+            Some("Movie.mkv")
+        );
+        assert_eq!(
+            parse_desktop_title(vlc, "Dizi.Bölüm.1.mkv - VLC ortam oynatıcısı").as_deref(),
+            Some("Dizi.Bölüm.1.mkv")
+        );
+        assert_eq!(
+            parse_desktop_title(vlc, "电影.mp4 - VLC 媒体播放器").as_deref(),
+            Some("电影.mp4")
+        );
+    }
+
+    #[test]
+    fn parse_desktop_title_mpc_mpv_potplayer_and_kodi() {
+        let mpc_hc = desktop_player("mpc-hc64.exe").unwrap();
+        assert_eq!(parse_desktop_title(mpc_hc, "Media Player Classic Home Cinema"), None);
+        assert_eq!(parse_desktop_title(mpc_hc, "MPC-HC"), None);
+        assert_eq!(
+            parse_desktop_title(mpc_hc, r"C:\Videos\Episode 1.mkv - MPC-HC").as_deref(),
+            Some("Episode 1.mkv")
+        );
+
+        let mpc_be = desktop_player("mpc-be64.exe").unwrap();
+        assert_eq!(parse_desktop_title(mpc_be, "MPC-BE x64"), None);
+        assert_eq!(
+            parse_desktop_title(mpc_be, r"\\server\share\film.mp4 - MPC-BE x64").as_deref(),
+            Some("film.mp4")
+        );
+
+        let mpv = desktop_player("mpv.exe").unwrap();
+        assert_eq!(parse_desktop_title(mpv, "mpv"), None);
+        assert_eq!(parse_desktop_title(mpv, "No file - mpv"), None);
+        assert_eq!(parse_desktop_title(mpv, "clip.webm - mpv").as_deref(), Some("clip.webm"));
+
+        let pot = desktop_player("potplayermini64.exe").unwrap();
+        assert_eq!(parse_desktop_title(pot, "PotPlayer"), None);
+        assert_eq!(parse_desktop_title(pot, "trailer.mkv - PotPlayer").as_deref(), Some("trailer.mkv"));
+
+        let kodi = desktop_player("kodi.exe").unwrap();
+        assert_eq!(parse_desktop_title(kodi, "Kodi"), None);
+        assert_eq!(parse_desktop_title(kodi, "Interstellar - Kodi").as_deref(), Some("Interstellar"));
+    }
+
+    #[test]
+    fn matches_gsmtc_deduplicates_known_players() {
+        let vlc = desktop_player("vlc.exe").unwrap();
+        assert!(matches_gsmtc(vlc, &["VLC".to_string()]));
+        assert!(matches_gsmtc(vlc, &["vlc.exe".to_string()]));
+        assert!(!matches_gsmtc(vlc, &["Spotify.exe".to_string(), "Chrome".to_string()]));
+
+        let pot = desktop_player("potplayermini64.exe").unwrap();
+        assert!(matches_gsmtc(pot, &["PotPlayer".to_string()]));
+        assert!(matches_gsmtc(pot, &["PotPlayerMini64.exe".to_string()]));
+        assert!(!matches_gsmtc(pot, &["mpv.exe".to_string()]));
     }
 }

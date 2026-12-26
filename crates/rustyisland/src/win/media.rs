@@ -82,6 +82,7 @@ struct Cache {
     covers: HashMap<String, (u64, Cover)>,
     icons: HashMap<String, Option<Arc<Raw>>>,
     watched: Vec<(Session, i64, i64, i64)>,
+    desktop_hwnds: HashMap<String, windows::Win32::Foundation::HWND>,
 }
 
 fn sync_watches(sessions: &[Session], watched: &mut Vec<(Session, i64, i64, i64)>, wake: &mpsc::Sender<Cmd>) {
@@ -123,11 +124,13 @@ fn sync_watches(sessions: &[Session], watched: &mut Vec<(Session, i64, i64, i64)
 
 fn read(mgr: &Manager, clock: &Instant, cache: &mut Cache, wake: &mpsc::Sender<Cmd>) -> Vec<Row> {
     let mut rows = Vec::new();
+    let mut gsmtc_apps = Vec::new();
     let sessions: Vec<Session> = mgr.GetSessions().map(|l| l.into_iter().collect()).unwrap_or_default();
     sync_watches(&sessions, &mut cache.watched, wake);
     for s in sessions {
         let Ok(app) = s.SourceAppUserModelId() else { continue };
         let app = app.to_string();
+        gsmtc_apps.push(app.clone());
         let (mut title, mut artist) = (String::new(), String::new());
         let mut props = None;
         if let Ok(op) = s.TryGetMediaPropertiesAsync() {
@@ -179,6 +182,30 @@ fn read(mgr: &Manager, clock: &Instant, cache: &mut Cache, wake: &mpsc::Sender<C
         }
         rows.push(Row { app, title, artist, playing, position, duration, since: entry.1, cover, blur, accent, icon });
     }
+    let detected = super::players::scan(&gsmtc_apps);
+    cache.desktop_hwnds.clear();
+    for d in detected {
+        cache.desktop_hwnds.insert(d.app.clone(), d.hwnd);
+        let icon = cache.icons.entry(d.app.clone()).or_insert_with(|| super::appicon::for_app(&d.app)).clone();
+        let now = clock.elapsed().as_secs_f64();
+        let entry = cache.seen.entry(d.app.clone()).or_insert((d.playing, now));
+        if entry.0 != d.playing {
+            *entry = (d.playing, now);
+        }
+        rows.push(Row {
+            app: d.app,
+            title: d.title,
+            artist: d.artist,
+            playing: d.playing,
+            position: 0.0,
+            duration: 0.0,
+            since: entry.1,
+            cover: None,
+            blur: None,
+            accent: None,
+            icon,
+        });
+    }
     rows
 }
 
@@ -199,9 +226,11 @@ fn rows_changed(prev: &[Row], next: &[Row], elapsed: f64) -> bool {
         {
             return true;
         }
-        let expected = if a.playing { a.position + elapsed } else { a.position };
-        if (b.position - expected).abs() > 2.5 {
-            return true;
+        if a.duration > 0.0 || b.duration > 0.0 {
+            let expected = if a.playing { a.position + elapsed } else { a.position };
+            if (b.position - expected).abs() > 2.5 {
+                return true;
+            }
         }
     }
     false
@@ -242,20 +271,26 @@ pub fn spawn(tx: Tx) -> mpsc::Sender<Cmd> {
                 Cmd::Toggle(app) => {
                     if let Some(s) = find(&mgr, &app) {
                         let _ = s.TryTogglePlayPauseAsync();
+                    } else if let Some(hwnd) = cache.desktop_hwnds.get(&app).copied() {
+                        super::players::send_command(hwnd, super::players::Transport::Toggle);
                     }
-                    fast_polls = 2;
+                    fast_polls = 3;
                 }
                 Cmd::Next(app) => {
                     if let Some(s) = find(&mgr, &app) {
                         let _ = s.TrySkipNextAsync();
+                    } else if let Some(hwnd) = cache.desktop_hwnds.get(&app).copied() {
+                        super::players::send_command(hwnd, super::players::Transport::Next);
                     }
-                    fast_polls = 2;
+                    fast_polls = 3;
                 }
                 Cmd::Previous(app) => {
                     if let Some(s) = find(&mgr, &app) {
                         let _ = s.TrySkipPreviousAsync();
+                    } else if let Some(hwnd) = cache.desktop_hwnds.get(&app).copied() {
+                        super::players::send_command(hwnd, super::players::Transport::Previous);
                     }
-                    fast_polls = 2;
+                    fast_polls = 3;
                 }
                 Cmd::Seek(app, secs) => {
                     if let Some(s) = find(&mgr, &app) {
@@ -274,9 +309,11 @@ pub fn spawn(tx: Tx) -> mpsc::Sender<Cmd> {
                     for app in apps {
                         if let Some(s) = find(&mgr, &app) {
                             let _ = s.TryPauseAsync();
+                        } else if let Some(hwnd) = cache.desktop_hwnds.get(&app).copied() {
+                            super::players::send_command(hwnd, super::players::Transport::Pause);
                         }
                     }
-                    fast_polls = 2;
+                    fast_polls = 3;
                 }
                 Cmd::Activate(app) => {
                     let _ = super::appicon::activate_app(&app);

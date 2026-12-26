@@ -13,6 +13,7 @@ pub mod log;
 pub mod media;
 pub mod osd;
 pub mod owner;
+pub mod players;
 pub mod sound;
 pub mod startup;
 pub mod sysinfo;
