@@ -281,6 +281,39 @@ pub fn clear_region(hwnd: HWND) {
     }
 }
 
+/// Whether the island wants its window out of the window list altogether (#35).
+static CONCEALED: AtomicBool = AtomicBool::new(false);
+
+/// Hides (`true`) or shows (`false`) the whole window, not just its pixels (#35). An emptied region (`clear_region`) still
+/// leaves a visible, oversized window that screenshot tools find with a plain window list and offer to capture. The wish
+/// is stored here at once and applied by `apply_concealed`, so a hide queued behind a show can never win.
+pub fn set_concealed(hwnd: HWND, on: bool) {
+    wish_concealed(on);
+    apply_concealed(hwnd);
+}
+
+/// Records the wish only (the render pass must not call `ShowWindow` itself): `apply_concealed` acts on it off the pass.
+pub fn wish_concealed(on: bool) {
+    CONCEALED.store(on, Ordering::Relaxed);
+}
+
+/// Brings the window in line with the last `set_concealed`.
+pub fn apply_concealed(hwnd: HWND) {
+    let want_hidden = CONCEALED.load(Ordering::Relaxed);
+    unsafe {
+        let visible = IsWindowVisible(hwnd).as_bool();
+        if want_hidden && visible {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        } else if !want_hidden && !visible {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+}
+
+pub fn is_concealed() -> bool {
+    CONCEALED.load(Ordering::Relaxed)
+}
+
 /// Moves and sizes the window, in physical px.
 pub fn place(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
     unsafe {

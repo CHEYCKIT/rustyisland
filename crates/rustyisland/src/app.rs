@@ -1110,6 +1110,25 @@ impl IslandView {
             }
         }
 
+        // The window was taken out of the window list while nothing is drawn (#35): bring it back before anything is due.
+        if win::window::is_concealed() {
+            let wanted = self.island.visible()
+                || self.mini_flash_reveal(now)
+                || self.osd_reveal(now)
+                || self.timer_done_reveal(now)
+                || self.open.value(now) > 0.005
+                || self.peek.value(now) > 0.005
+                || (self.island.hidden_soft() && (self.mini.value(now) > 0.005 || self.osd_anim.value(now) > 0.005));
+            if wanted {
+                if let Some(h) = self.hwnd {
+                    win::window::set_concealed(h, false);
+                    win::window::force_topmost(h);
+                    self.region = [i32::MIN; 7];
+                    cx.notify();
+                }
+            }
+        }
+
         // The stored shape is the only thing a click can land outside of (#23); re-assert it once a second
         // while on screen in case anything else has touched the window's GDI region in the meantime.
         if self.island.visible() && now - self.last_region > 1.0 {
@@ -6324,6 +6343,17 @@ impl Render for IslandView {
                     let hwnd_val = h.0 as isize;
                     cx.spawn(async move |_, _| {
                         win::window::clear_region(HWND(hwnd_val as *mut _));
+                    })
+                    .detach();
+                }
+                // Nothing is drawn, so take the window out of the window list too (#35): screenshot tools list windows
+                // and would otherwise offer the empty, oversized rectangle. The update loop shows it again before
+                // anything is due on screen.
+                if !win::window::is_concealed() {
+                    win::window::wish_concealed(true);
+                    let hwnd_val = h.0 as isize;
+                    cx.spawn(async move |_, _| {
+                        win::window::apply_concealed(HWND(hwnd_val as *mut _));
                     })
                     .detach();
                 }
