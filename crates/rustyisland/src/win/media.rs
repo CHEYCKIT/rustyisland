@@ -48,8 +48,10 @@ pub enum Cmd {
     Mute(bool),
     /// Focus / open the player app.
     Activate(String),
-    /// Re-read sessions right away (fired by GSMTC change events or override expiry).
+    /// Re-read sessions after a GSMTC change event.
     Refresh,
+    /// Send the current state even when it matches the last broadcast.
+    Snapshot,
 }
 
 /// A cheap fingerprint of thumbnail bytes — only used to notice the art changed, never for security.
@@ -320,6 +322,10 @@ pub fn spawn(tx: Tx) -> mpsc::Sender<Cmd> {
                 }
                 Cmd::Refresh => {
                     should_read = true;
+                }
+                Cmd::Snapshot => {
+                    should_read = true;
+                    force = true;
                 }
             };
             match cmd {

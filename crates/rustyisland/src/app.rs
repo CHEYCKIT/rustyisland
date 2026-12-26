@@ -600,6 +600,8 @@ struct IslandView {
     cover_mon: Arc<Mutex<Rect>>,
     scale: f32,
     hwnd: Option<HWND>,
+    /// Each monitor owns a window. A queued hide must only consult this view.
+    concealed: bool,
     pending_place: Option<(i32, i32, i32, i32)>,
     theme: Option<bool>,
     dark: bool,
@@ -904,6 +906,7 @@ impl IslandView {
             cover_mon,
             scale,
             hwnd,
+            concealed: false,
             pending_place: None,
             theme,
             dark,
@@ -1030,6 +1033,12 @@ impl IslandView {
             POPUP_HOLD_UNTIL_MS.fetch_max(hold_clock_ms() + POPUP_HOLD_MS, Ordering::Relaxed);
         }
         let mut changed = self.drain(now, window, cx);
+        // A player can ignore a toggle. Unchanged readings normally produce no Media event,
+        // so request one unconditionally once the optimistic state expires.
+        if self.play_override.as_ref().is_some_and(|(_, _, until)| now >= *until) {
+            self.play_override = None;
+            let _ = self.media_cmd.send(Cmd::Snapshot);
+        }
         if self.place_window(cx) {
             self.region = [i32::MIN; 7];
             changed = true;
@@ -1112,7 +1121,7 @@ impl IslandView {
         }
 
         // The window was taken out of the window list while nothing is drawn (#35): bring it back before anything is due.
-        if win::window::is_concealed() {
+        if self.concealed {
             let wanted = self.island.visible()
                 || self.mini_flash_reveal(now)
                 || self.osd_reveal(now)
@@ -1122,6 +1131,7 @@ impl IslandView {
                 || (self.island.hidden_soft() && (self.mini.value(now) > 0.005 || self.osd_anim.value(now) > 0.005));
             if wanted {
                 if let Some(h) = self.hwnd {
+                    self.concealed = false;
                     win::window::set_concealed(h, false);
                     win::window::force_topmost(h);
                     self.region = [i32::MIN; 7];
@@ -4381,7 +4391,7 @@ impl IslandView {
             .items_center()
             .gap(px(6.0 * k))
             .px(px(6.0 * k))
-            .py(px(1.5 * k))
+            .py(px(3.0 * k))
             .rounded_md()
             .cursor_pointer()
             .hover(|s| s.bg(rgba(p.hover)))
@@ -6410,23 +6420,17 @@ impl Render for IslandView {
         // Stay rendered until closing animation finishes so hiding retracts smoothly into the top edge.
         let shown_now = self.island.visible() || p > 0.005 || peek_v > 0.005 || flash_shown;
         if !shown_now {
-            if let Some(h) = self.hwnd {
-                if self.region[0] != -1 {
+            if self.hwnd.is_some() {
+                // Hide the empty window from screenshot tools (#35). ShowWindow must run outside
+                // render. Recheck the live view so a queued hide cannot undo a later reveal.
+                if !self.concealed {
+                    self.concealed = true;
                     self.region = [-1, 0, 0, 0, 0, 0, 0];
-                    let hwnd_val = h.0 as isize;
-                    cx.spawn(async move |_, _| {
-                        win::window::clear_region(HWND(hwnd_val as *mut _));
-                    })
-                    .detach();
-                }
-                // Nothing is drawn, so take the window out of the window list too (#35): screenshot tools list windows
-                // and would otherwise offer the empty, oversized rectangle. The update loop shows it again before
-                // anything is due on screen.
-                if !win::window::is_concealed() {
-                    win::window::wish_concealed(true);
-                    let hwnd_val = h.0 as isize;
-                    cx.spawn(async move |_, _| {
-                        win::window::apply_concealed(HWND(hwnd_val as *mut _));
+                    cx.spawn(async move |this, cx| {
+                        if let Ok(Some(h)) = this.read_with(cx, |view, _| view.hwnd.filter(|_| view.concealed)) {
+                            win::window::clear_region(h);
+                            win::window::set_concealed(h, true);
+                        }
                     })
                     .detach();
                 }
