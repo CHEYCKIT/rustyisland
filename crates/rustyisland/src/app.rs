@@ -278,16 +278,16 @@ fn save_settings(s: &Settings) {
     }
 }
 
-fn timing(s: &Settings) -> Timing {
+fn timing(s: &Settings, playing: bool) -> Timing {
     Timing {
         open_on_hover: s.open_on_hover,
         hover_delay: s.hover_delay_ms as f64 / 1000.0,
         close_delay: s.close_delay_ms as f64 / 1000.0,
         peek_secs: s.notification_seconds as f64,
-        // "Always show" overrides the three ways of hiding.
+        // "Always show" overrides all hide settings.
         hide_on_fullscreen: s.hide_on_fullscreen && !s.always_show,
         hide_on_maximized: s.hide_on_maximized && !s.always_show,
-        always_hide: s.always_hide && !s.always_show,
+        always_hide: s.hide_at_rest(playing),
     }
 }
 
@@ -799,7 +799,7 @@ impl IslandView {
         };
         let cover_mon = Arc::new(Mutex::new(mon_phys));
 
-        let mut island = Island::new(timing(&settings));
+        let mut island = Island::new(timing(&settings, false));
         let mut tabs = settings.tabs();
         tabs.push(Tab::Settings);
         island.set_available(&tabs);
@@ -1537,7 +1537,11 @@ impl IslandView {
                         }
                         self.last_sig = sig;
                     }
-                    let play_to = if self.current_row().is_some_and(|r| r.playing) { 1.0 } else { 0.0 };
+                    let playing = self.current_row().is_some_and(|r| r.playing);
+                    if self.settings.hide_when_idle {
+                        self.refresh_visibility(playing);
+                    }
+                    let play_to = if playing { 1.0 } else { 0.0 };
                     if self.play_anim.target() != play_to {
                         self.play_anim.retarget(now, play_to, Spring::new(26.0, 0.82));
                     }
@@ -1639,6 +1643,9 @@ impl IslandView {
                     r.playing = new_playing;
                     self.shown.insert(r.app.clone(), (r.title.clone(), r.position, self.row_at));
                     self.play_override = Some((app.clone(), new_playing, now + 0.65));
+                    if self.settings.hide_when_idle {
+                        self.refresh_visibility(self.current_row().is_some_and(|r| r.playing));
+                    }
                     self.play_anim.retarget(now, if new_playing { 1.0 } else { 0.0 }, Spring::new(26.0, 0.82));
                     cx.notify();
                 }
@@ -1735,6 +1742,18 @@ impl IslandView {
                 since: r.since,
             })
             .collect()
+    }
+
+    fn refresh_visibility(&mut self, playing: bool) {
+        // A track change can leave a six-second flash running after the player pauses.
+        if self.settings.hide_when_idle && !playing {
+            self.mini_flash = 0.0;
+        }
+        let next = timing(&self.settings, playing);
+        // Reapplying unchanged timing on every media update can close a revealed panel.
+        if next != self.island.timing {
+            self.island.set_timing(next);
+        }
     }
 
     fn current_row(&self) -> Option<&Row> {
@@ -1998,11 +2017,11 @@ impl IslandView {
     /// fire for the view that made the change too, not only for the other monitors.
     fn apply_settings(&mut self, s: Settings, before: Settings, window: &mut Window, cx: &mut Context<Self>) {
         self.settings = s.sanitized();
-        self.island.set_timing(timing(&self.settings));
         let mut tabs = self.settings.tabs();
         tabs.push(Tab::Settings);
         self.island.set_available(&tabs);
         self.filter = self.settings.music_app_filter();
+        self.refresh_visibility(self.current_row().is_some_and(|r| r.playing));
         if self.settings.music_blur != before.music_blur {
             self.blur_anim.retarget(
                 self.now(),
@@ -4522,13 +4541,23 @@ impl IslandView {
             idle_row = idle_row.child(self.chip_c(
                 id,
                 label,
-                if mode == IdleNotch::Empty { s.idle_widgets.is_empty() } else { s.idle_widgets.contains(&mode) },
+                !s.hide_when_idle && match mode {
+                    IdleNotch::Empty => s.idle_widgets.is_empty(),
+                    _ => s.idle_widgets.contains(&mode),
+                },
                 cx,
                 move |t, w, cx| {
                     t.edit(w, cx, |s| s.toggle_idle_widget(mode));
                 },
             ));
         }
+        idle_row = idle_row.child(self.chip_c(
+            "idle-hide",
+            self.tr("Hide"),
+            s.hide_when_idle,
+            cx,
+            |t, w, cx| t.edit(w, cx, Settings::toggle_hide_idle),
+        ));
         // In the gap between Idle chips and Sound: cycles through the Music progress-bar styles.
         let pstyle = s.progress_style;
         let pstyle_label = match pstyle {

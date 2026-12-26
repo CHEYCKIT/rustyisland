@@ -33,6 +33,7 @@ Open on hover:
 | Size | 60 % to 160 % |
 | Idle notch | Off, Battery (icon + %), Time (follows Windows 12h/24h format), or Date; upcoming calendar reminders appear automatically from their reminder lead time |
 | Opening | on hover (with a delay you set) or on click |
+| Idle → Hide | Hides when playback pauses or stops. Hover the top strip to reveal it. Select Hide again to restore your idle widgets. Full-screen and maximized settings still apply. |
 | Always hide | keeps the closed island hidden until you hover the top strip (notifications, OSD, and new-song flashes still show) |
 | Full screen | hides while a video or game is full screen; hovering the thin top strip reveals it smoothly, and notifications still peek |
 | Maximized | optionally hides while a window is maximized (off by default); top-strip hover reveals it smoothly, and notifications still peek |

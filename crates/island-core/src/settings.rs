@@ -136,6 +136,8 @@ pub struct Settings {
     pub hide_on_maximized: bool,
     /// Keeps the closed island hidden until you hover the top wake strip (notifications, OSD, and new-song flashes still show).
     pub always_hide: bool,
+    /// Hide the closed island while none of the allowed players is playing.
+    pub hide_when_idle: bool,
     /// Keeps the closed island on screen even over full-screen programs and maximized windows (the opposite of the two hide
     /// switches and of "Always hide", which it overrides).
     pub always_show: bool,
@@ -198,6 +200,7 @@ impl Default for Settings {
             hide_on_fullscreen: true,
             hide_on_maximized: false,
             always_hide: false,
+            hide_when_idle: false,
             always_show: false,
             notifications: true,
             notification_seconds: 5,
@@ -224,6 +227,19 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Keep the selected widgets so turning Hide off can restore them.
+    pub fn toggle_hide_idle(&mut self) {
+        self.hide_when_idle = !self.hide_when_idle;
+        if self.hide_when_idle {
+            self.always_hide = false;
+            self.always_show = false;
+        }
+    }
+
+    pub fn hide_at_rest(&self, playing: bool) -> bool {
+        !self.always_show && (self.always_hide || (self.hide_when_idle && !playing))
+    }
+
     /// Every number pulled into its range.
     pub fn sanitized(mut self) -> Settings {
         self.size_percent = self.size_percent.clamp(60, 160);
@@ -234,6 +250,9 @@ impl Settings {
         self.clipboard_max = self.clipboard_max.clamp(10, 500);
         if self.always_show {
             self.always_hide = false;
+        }
+        if self.always_hide || self.always_show {
+            self.hide_when_idle = false;
         }
         self.idle_widgets.retain(|w| *w != IdleNotch::Empty);
         let mut seen = Vec::new();
@@ -250,6 +269,10 @@ impl Settings {
 
     /// Turns an idle widget on or off (`Empty` clears them all). The legacy single choice follows the first one.
     pub fn toggle_idle_widget(&mut self, w: IdleNotch) {
+        if self.hide_when_idle {
+            self.idle_widgets.clear();
+            self.hide_when_idle = false;
+        }
         if w == IdleNotch::Empty {
             self.idle_widgets.clear();
         } else if let Some(i) = self.idle_widgets.iter().position(|x| *x == w) {
@@ -363,6 +386,39 @@ mod tests {
             let s = Settings { idle_notch: mode, ..Settings::default() };
             assert_eq!(Settings::parse(&s.to_toml()).unwrap().idle_notch, mode);
         }
+    }
+
+    #[test]
+    fn hide_idle_tracks_playback_and_preserves_widgets() {
+        let mut s = Settings::parse("always_hide = true").unwrap();
+        s.toggle_idle_widget(IdleNotch::Time);
+        s.toggle_hide_idle();
+        let mut s = Settings::parse(&s.to_toml()).unwrap();
+        assert!(s.hide_when_idle && !s.always_hide);
+        assert!(s.hide_at_rest(false));
+        assert!(!s.hide_at_rest(true));
+        s.toggle_hide_idle();
+        assert_eq!(s.idle_widgets, vec![IdleNotch::Time]);
+        assert!(!s.hide_at_rest(false));
+        s.toggle_hide_idle();
+        s.toggle_idle_widget(IdleNotch::Empty);
+        assert!(!s.hide_when_idle);
+    }
+
+    #[test]
+    fn idle_hide_respects_other_visibility_choices() {
+        let mut s = Settings::parse("always_show = true").unwrap();
+        assert!(!s.hide_when_idle);
+        s.toggle_hide_idle();
+        assert!(s.hide_when_idle && !s.always_show);
+        s.toggle_idle_widget(IdleNotch::Battery);
+        assert!(!s.hide_when_idle);
+        assert_eq!(s.idle_widgets, vec![IdleNotch::Battery]);
+
+        let hidden = Settings::parse("always_hide = true\nhide_when_idle = true").unwrap();
+        assert!(!hidden.hide_when_idle && hidden.hide_at_rest(true));
+        let shown = Settings::parse("always_show = true\nhide_when_idle = true").unwrap();
+        assert!(!shown.hide_when_idle && !shown.hide_at_rest(false));
     }
 
     #[test]

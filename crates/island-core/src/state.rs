@@ -638,6 +638,30 @@ mod tests {
     }
 
     #[test]
+    fn idle_hide_follows_playback_and_allows_temporary_reveals() {
+        let s = crate::settings::Settings { hide_when_idle: true, ..Default::default() };
+        let timing = |playing| Timing { always_hide: s.hide_at_rest(playing), ..Timing::default() };
+        let mut i = Island::new(timing(false));
+        assert!(!i.visible());
+        i.set_timing(timing(true));
+        assert!(i.visible());
+        i.pointer(1.0, true);
+        i.set_timing(timing(false));
+        assert!(i.visible());
+        i.pointer(2.0, false);
+        assert!(!i.visible());
+        i.notification(3.0);
+        assert!(i.visible());
+        i.tick(9.0);
+        assert!(!i.visible());
+        i.pointer(10.0, true);
+        assert!(i.visible());
+        i.set_timing(timing(true));
+        i.pointer(11.0, false);
+        assert!(i.visible());
+    }
+
+    #[test]
     fn always_hide_hides_at_rest_reveals_on_hover_and_peeks_on_notification() {
         let mut i = Island::new(Timing {
             always_hide: true,
