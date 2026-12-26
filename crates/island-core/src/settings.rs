@@ -126,6 +126,8 @@ pub struct Settings {
     pub pill_gap: u32,
     /// Opens when the pointer rests on it; false: opens on click only.
     pub open_on_hover: bool,
+    /// Open on this tab, or use the last selected tab when absent.
+    pub default_tab: Option<crate::state::Tab>,
     /// How long the pointer must rest before it opens, in ms (0 to 1000).
     pub hover_delay_ms: u32,
     /// How long after the pointer leaves it closes, in ms (0 to 3000).
@@ -195,6 +197,7 @@ impl Default for Settings {
             size_percent: 100,
             pill_gap: 8,
             open_on_hover: true,
+            default_tab: None,
             hover_delay_ms: 180,
             close_delay_ms: 350,
             hide_on_fullscreen: true,
@@ -386,6 +389,18 @@ mod tests {
             let s = Settings { idle_notch: mode, ..Settings::default() };
             assert_eq!(Settings::parse(&s.to_toml()).unwrap().idle_notch, mode);
         }
+    }
+
+    #[test]
+    fn default_tab_is_optional_and_round_trips_for_every_tab() {
+        let mut s = Settings::parse("").unwrap();
+        assert_eq!(s.default_tab, None);
+        for tab in s.tabs().into_iter().chain([crate::state::Tab::Settings]) {
+            s.default_tab = Some(tab);
+            assert_eq!(Settings::parse(&s.to_toml()).unwrap().default_tab, Some(tab));
+        }
+        s.default_tab = None;
+        assert!(!s.to_toml().contains("default_tab"));
     }
 
     #[test]

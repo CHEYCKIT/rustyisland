@@ -281,6 +281,7 @@ fn save_settings(s: &Settings) {
 fn timing(s: &Settings, playing: bool) -> Timing {
     Timing {
         open_on_hover: s.open_on_hover,
+        default_tab: s.default_tab,
         hover_delay: s.hover_delay_ms as f64 / 1000.0,
         close_delay: s.close_delay_ms as f64 / 1000.0,
         peek_secs: s.notification_seconds as f64,
@@ -1557,8 +1558,8 @@ impl IslandView {
                 }
                 Event::OpenSettings => {
                     if self.is_primary {
-                        self.island.select_tab(Tab::Settings);
                         self.island.reveal_and_open();
+                        self.island.select_tab(Tab::Settings);
                         if let Some(h) = self.hwnd {
                             win::window::force_topmost(h);
                         }
@@ -2900,6 +2901,18 @@ impl IslandView {
             }))
     }
 
+    fn tab_asset(tab: Tab) -> (&'static str, SharedString) {
+        match tab {
+            Tab::Music => ("tab-music", IconName::Music.path()),
+            Tab::Calendar => ("tab-calendar", IconName::Calendar.path()),
+            Tab::Timer => ("tab-timer", IconName::Timer.path()),
+            Tab::Notifications => ("tab-notif", IconName::Bell.path()),
+            Tab::Clipboard => ("tab-clip", IconName::Clipboard.path()),
+            Tab::Devices => ("tab-devices", "icons/bluetooth.svg".into()),
+            Tab::Settings => ("tab-settings", IconName::Settings.path()),
+        }
+    }
+
     fn tab_bar(&self, on_dark_media: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let k = self.layout.scale;
         let pinned = self.island.pinned();
@@ -2910,15 +2923,7 @@ impl IslandView {
         };
         let mut icons = div().flex().flex_row().items_center().gap(px(3.0 * k));
         for tab in self.settings.tabs() {
-            let (id, path) = match tab {
-                Tab::Music => ("tab-music", IconName::Music.path()),
-                Tab::Calendar => ("tab-calendar", IconName::Calendar.path()),
-                Tab::Timer => ("tab-timer", IconName::Timer.path()),
-                Tab::Notifications => ("tab-notif", IconName::Bell.path()),
-                Tab::Clipboard => ("tab-clip", IconName::Clipboard.path()),
-                Tab::Devices => ("tab-devices", "icons/bluetooth.svg".into()),
-                Tab::Settings => ("tab-settings", IconName::Settings.path()),
-            };
+            let (id, path) = Self::tab_asset(tab);
             icons = icons.child(self.tab_icon(tab, id, path, on_dark_media, cx));
         }
         icons = icons
@@ -3674,8 +3679,8 @@ impl IslandView {
             }
             self.timer_done_until = 0.0;
             self.edit(window, cx, |s| s.timer_view = view);
-            self.island.select_tab(Tab::Timer);
             self.island.click(self.now());
+            self.island.select_tab(Tab::Timer);
             cx.notify();
             return;
         }
@@ -4376,7 +4381,7 @@ impl IslandView {
             .items_center()
             .gap(px(6.0 * k))
             .px(px(6.0 * k))
-            .py(px(3.0 * k))
+            .py(px(1.5 * k))
             .rounded_md()
             .cursor_pointer()
             .hover(|s| s.bg(rgba(p.hover)))
@@ -4399,6 +4404,44 @@ impl IslandView {
                     .child(label.into()),
             )
             .on_click(cx.listener(move |this, _, window, cx| this.edit(window, cx, f)))
+    }
+
+    fn default_tab_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let k = self.layout.scale;
+        let p = self.pal;
+        let selected = self.settings.default_tab;
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.0 * k))
+            .child(div().text_size(px(10.5 * k)).text_color(rgb(p.dim)).child(self.tr("Default tab")))
+            .child(self.chip_c("default-last", self.tr("Last used"), selected.is_none(), cx, |t, w, cx| {
+                t.edit(w, cx, |s| s.default_tab = None);
+            }));
+        for (index, tab) in self.settings.tabs().into_iter().chain([Tab::Settings]).enumerate() {
+            let on = selected == Some(tab);
+            let (_, path) = Self::tab_asset(tab);
+            row = row.child(
+                div()
+                    .id(("default-tab", index))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(25.0 * k))
+                    .h(px(21.0 * k))
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(rgba(if on { p.chip_on_bg } else { p.chip_off_bg }))
+                    .child(Self::icon(path, 13.0 * k, if on { p.chip_on_text } else { p.text }))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.edit(window, cx, |s| s.default_tab = Some(tab));
+                    })),
+            );
+        }
+        row
     }
 
     fn settings_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4662,7 +4705,7 @@ impl IslandView {
         let page = div()
             .flex()
             .flex_col()
-            .gap(px(7.0 * k))
+            .gap(px(4.0 * k))
             .child(
                 div()
                     .flex()
@@ -4671,6 +4714,7 @@ impl IslandView {
                     .child(left)
                     .child(right),
             )
+            .child(self.default_tab_row(cx))
             .child(idle_row)
             .child(backdrops)
             .child(
@@ -6017,8 +6061,8 @@ impl IslandView {
                 };
                 this.edit(window, cx, |s| s.timer_view = view);
                 this.timer_done_until = 0.0;
-                this.island.select_tab(Tab::Timer);
                 this.island.click(this.now());
+                this.island.select_tab(Tab::Timer);
                 cx.stop_propagation();
                 cx.notify();
             }))

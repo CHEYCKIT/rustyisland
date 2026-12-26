@@ -4,7 +4,8 @@
 //! The app calls the input methods when something happens, asks [`Island::next_deadline`] when to call [`Island::tick`]
 //! again (so nothing runs while nothing is due), and reads [`Island::target`] to move the shape.
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Tab {
     Music,
     Calendar,
@@ -28,6 +29,8 @@ pub enum Mode {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Timing {
     pub open_on_hover: bool,
+    /// None keeps the last tab on a normal open.
+    pub default_tab: Option<Tab>,
     pub hover_delay: f64,
     pub close_delay: f64,
     pub peek_secs: f64,
@@ -42,6 +45,7 @@ impl Default for Timing {
     fn default() -> Self {
         Timing {
             open_on_hover: true,
+            default_tab: None,
             hover_delay: 0.18,
             close_delay: 0.35,
             peek_secs: 5.0,
@@ -301,6 +305,8 @@ impl Island {
         // opened from a peek: the notification that was shown is the tab to land on
         if self.mode == Mode::Peek {
             self.tab = Tab::Notifications;
+        } else if self.mode == Mode::Closed && let Some(tab) = self.timing.default_tab {
+            self.tab = tab;
         }
         self.mode = Mode::Open;
         self.hover_since = None;
@@ -374,6 +380,57 @@ mod tests {
 
     fn island() -> Island {
         Island::new(Timing::default())
+    }
+
+    #[test]
+    fn default_tab_applies_only_after_the_island_closes() {
+        let mut i = Island::new(Timing { default_tab: Some(Tab::Music), ..Timing::default() });
+        i.pointer(0.0, true);
+        i.tick(0.2);
+        i.select_tab(Tab::Settings);
+        i.pointer(1.0, false);
+        i.pointer(1.1, true);
+        i.tick(1.5);
+        assert_eq!((i.mode(), i.tab()), (Mode::Open, Tab::Settings));
+        i.pointer(2.0, false);
+        i.tick(2.5);
+        assert_eq!(i.mode(), Mode::Closed);
+        i.pointer(3.0, true);
+        i.tick(3.2);
+        assert_eq!((i.mode(), i.tab()), (Mode::Open, Tab::Music));
+    }
+
+    #[test]
+    fn last_used_keeps_settings_on_reopen() {
+        let mut i = island();
+        i.click(0.0);
+        i.select_tab(Tab::Settings);
+        i.close();
+        i.pointer(1.0, true);
+        i.tick(1.2);
+        assert_eq!((i.mode(), i.tab()), (Mode::Open, Tab::Settings));
+    }
+
+    #[test]
+    fn default_tab_works_with_idle_hide_and_yields_to_peeks() {
+        let mut i = Island::new(Timing {
+            default_tab: Some(Tab::Calendar),
+            always_hide: true,
+            ..Timing::default()
+        });
+        i.pointer(0.0, true);
+        i.click(0.1);
+        assert_eq!(i.tab(), Tab::Calendar);
+        i.select_tab(Tab::Settings);
+        i.pointer(1.0, false);
+        assert!(!i.visible());
+        i.pointer(2.0, true);
+        i.tick(2.2);
+        assert_eq!(i.tab(), Tab::Calendar);
+        i.pointer(3.0, false);
+        i.notification(4.0);
+        i.click(4.1);
+        assert_eq!(i.tab(), Tab::Notifications);
     }
 
     #[test]
