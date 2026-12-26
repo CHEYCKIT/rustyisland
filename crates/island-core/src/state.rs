@@ -164,7 +164,10 @@ impl Island {
         self.pointer_inside = inside;
         if inside {
             self.leave_since = None;
-            if self.hidden() {
+            // Not over a full-screen program (#21): a game that steers its camera with the mouse sweeps the pointer over
+            // the top edge all the time, and every sweep woke the island and took the game's focus. The user's switch
+            // says "hide in full screen", so it stays hidden there: a notification still peeks, the pin still shows it.
+            if self.hidden() && !self.hidden_by_fullscreen() {
                 self.revealed = true;
             }
             if self.visible() && self.mode != Mode::Open && self.timing.open_on_hover {
@@ -209,7 +212,7 @@ impl Island {
     pub fn set_timing(&mut self, timing: Timing) {
         self.timing = timing;
         if self.hidden() {
-            if self.pointer_inside {
+            if self.pointer_inside && !self.hidden_by_fullscreen() {
                 self.revealed = true;
             } else if !self.pinned && self.mode != Mode::Peek {
                 self.revealed = false;
@@ -567,6 +570,44 @@ mod tests {
         assert_eq!(i.mode(), Mode::Closed);
         assert!(!i.visible());
         assert_eq!(i.next_deadline(), None);
+    }
+
+    #[test]
+    fn the_pointer_does_not_wake_the_island_over_a_full_screen_program() {
+        // A game steering its camera with the mouse sweeps over the top edge all the time (#21).
+        let mut i = island();
+        i.fullscreen(true);
+        assert!(!i.visible());
+        i.pointer(1.0, true);
+        assert!(!i.visible(), "the wake strip is dead over a full-screen program");
+        assert!(!i.revealed());
+        i.tick(2.0);
+        assert_eq!(i.mode(), Mode::Closed, "and the hover delay opens nothing");
+        i.pointer(3.0, false);
+        i.fullscreen(false);
+        assert!(i.visible());
+    }
+
+    #[test]
+    fn the_pin_and_a_notification_still_show_the_island_over_a_full_screen_program() {
+        let mut i = island();
+        i.fullscreen(true);
+        i.notification(1.0);
+        assert_eq!(i.mode(), Mode::Peek, "a notification still peeks");
+        let mut p = island();
+        p.click(0.0);
+        p.toggle_pin(0.1);
+        p.fullscreen(true);
+        assert!(p.visible(), "a pinned island stays");
+    }
+
+    #[test]
+    fn toggling_the_hide_switch_with_the_pointer_on_the_strip_still_reveals_for_maximized_only() {
+        let mut i = Island::new(Timing { hide_on_maximized: true, hide_on_fullscreen: true, ..Timing::default() });
+        i.fullscreen(true);
+        i.pointer(0.0, true);
+        i.set_timing(Timing { hide_on_maximized: true, hide_on_fullscreen: true, ..Timing::default() });
+        assert!(!i.revealed(), "full screen never reveals");
     }
 
     #[test]
