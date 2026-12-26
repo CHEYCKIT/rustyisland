@@ -15,6 +15,7 @@ use windows::Win32::Graphics::Gdi::{
     ClientToScreen, CreateRectRgn, DeleteObject, GetMonitorInfoW, HRGN, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
     MONITORINFO, MonitorFromPoint, MonitorFromWindow, ScreenToClient,
 };
+use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DROPSHADOW, CallWindowProcW, DefWindowProcW, GCL_STYLE, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC, GetClassLongPtrW,
@@ -212,11 +213,23 @@ pub fn cover_at(x: i32, y: i32, own: HWND) -> Option<(HWND, String, bool)> {
     }
 }
 
+/// Margin (device px) around the shape's own bounding rect for the coarse region `set_shape` still sets (#35): wide
+/// enough to clear DirectComposition's own, sub-pixel AA feather with room to spare, so this region, unlike the old
+/// pixel-exact one `set_region` used to set, never has to line up with the drawn edge at all.
+const REGION_MARGIN_PX: i32 = 6;
+
 /// Sets the island's exact rounded shape (physical px, client coordinates) for hit-testing (#23): what is drawn is
-/// never clipped to it — DirectComposition's own, already anti-aliased alpha decides that on its own. Clears any
-/// GDI region `clear_region` may have left, so the drawn pixels are shown exactly as rendered, right up to the
-/// transparent edge. When `ear > 0 && top == 0`, the shape flares into outward concave top-left & top-right notch
-/// ears.
+/// never clipped to it — DirectComposition's own, already anti-aliased alpha decides that on its own, and a click
+/// outside the shape falls through to whatever is beneath it (`WM_NCHITTEST`, below), unaffected by anything here.
+///
+/// Also sets a much coarser GDI region: a plain rectangle, `REGION_MARGIN_PX` wider than the shape's own bounding box
+/// on every side (`Shape::bounding_rect`), so it is always safely outside the anti-aliased edge and never visibly
+/// clips the drawn pixels. Its only job is to keep `GetWindowRgn`/`WindowFromPoint`-based tools — a screenshot
+/// utility's "capture this window" detection, `cover_at`'s own dead-zone check — from seeing the window as the whole
+/// oversized rectangle it actually is, reserved for the island's fully open size and shadow (#35). The real,
+/// pixel-perfect shape stays in `SHAPES` for `WM_NCHITTEST` alone; this region is never relied on for either look or
+/// exact click routing. When `ear > 0 && top == 0`, the shape (and so this region) flares wider for the outward
+/// concave top-left & top-right notch ears.
 pub fn set_shape(hwnd: HWND, x0: i32, y0: i32, x1: i32, y1: i32, top: i32, bottom: i32, ear: i32) {
     let (dx, dy) = client_origin_in_window(hwnd);
     let shape = Shape { x0: x0 + dx, y0: y0 + dy, x1: x1 + dx, y1: y1 + dy, top, bottom, ear };
@@ -226,18 +239,25 @@ pub fn set_shape(hwnd: HWND, x0: i32, y0: i32, x1: i32, y1: i32, top: i32, botto
         None => shapes.push((hwnd.0 as isize, shape)),
     }
     drop(shapes);
-    clear_gdi_region(hwnd);
+    let mut cr = RECT::default();
+    let (max_w, max_h) = unsafe {
+        if GetClientRect(hwnd, &mut cr).is_ok() { (cr.right, cr.bottom) } else { (i32::MAX, i32::MAX) }
+    };
+    let (l, t, r, b) = shape.bounding_rect(REGION_MARGIN_PX, max_w, max_h);
+    set_gdi_region(hwnd, l, t, r, b);
 }
 
-/// `SetWindowRgn(hwnd, None, ...)`: nothing left clipping the window but what it draws itself.
-/// Uses `bRedraw = false` so this never forces a synchronous repaint while animating or typing.
-fn clear_gdi_region(hwnd: HWND) {
+/// `SetWindowRgn`, handle-leak-safe, with `bRedraw = false` so this never forces a synchronous repaint while
+/// animating or typing.
+fn set_gdi_region(hwnd: HWND, left: i32, top: i32, right: i32, bottom: i32) {
     unsafe {
+        let rgn = CreateRectRgn(left, top, right, bottom);
         let _ = SetLastError(WIN32_ERROR(0));
-        let prev = SetWindowRgnReal(hwnd, HRGN::default(), 0);
+        let prev = SetWindowRgnReal(hwnd, rgn, 0);
         if prev.0.is_null() {
             if GetLastError().0 != 0 {
-                crate::win::log::log("SetWindowRgn (clear) failed");
+                crate::win::log::log("SetWindowRgn failed");
+                let _ = DeleteObject(rgn.into());
             }
         } else {
             let _ = DeleteObject(prev.into());

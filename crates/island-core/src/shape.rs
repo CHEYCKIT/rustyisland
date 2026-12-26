@@ -1,6 +1,8 @@
-//! The island's own rounded silhouette (#23): a pure, testable point-in-shape test that the Windows side uses for
-//! hit-testing only. What is drawn is never clipped to this — DirectComposition's own alpha, already anti-aliased
-//! by the GPU, decides that on its own. A click outside this shape falls through to whatever is beneath it.
+//! The island's own rounded silhouette (#23): a pure, testable point-in-shape test the Windows side uses for exact
+//! hit-testing (`WM_NCHITTEST`), and [`Shape::bounding_rect`], a much coarser rectangle of the same shape for the
+//! one thing hit-testing alone cannot cover (#35): tools that ask the OS "what window is here" (screenshot capture,
+//! `WindowFromPoint`) by its region or rect, not by sending it a click. What is drawn is never clipped to either —
+//! DirectComposition's own alpha, already anti-aliased by the GPU, decides that on its own.
 
 /// Client-px rect plus corner and notch-ear radii. `ear` only flares the shape when `top == 0` (a flat top, flush
 /// with the screen edge, is the only time the notch style asks for ears).
@@ -58,6 +60,26 @@ impl Shape {
 fn in_circle(x: i32, y: i32, cx: i32, cy: i32, r: i32) -> bool {
     let (dx, dy) = ((x - cx) as i64, (y - cy) as i64);
     dx * dx + dy * dy <= (r as i64) * (r as i64)
+}
+
+impl Shape {
+    /// A plain rectangle (client px) that fully encloses the shape and its ears, widened by `margin` on every side and
+    /// capped at `[max_w, max_h]` (#35): wide enough that a hard GDI clip at its edge never touches the drawn,
+    /// anti-aliased silhouette (`margin` only has to clear the sub-pixel AA feather, a couple of px is ample), but far
+    /// tighter than the whole oversized window. The ears are the only part that reaches past `x0`/`x1`. A side that
+    /// widens past 0 is left as it is: Windows clips a region to the window's own client area on its own, and the
+    /// shape's own coordinates are already kept inside it (`app.rs`'s `region_target`), so this only ever matters at
+    /// the far edge, where a region must never claim more than the window actually has.
+    pub fn bounding_rect(&self, margin: i32, max_w: i32, max_h: i32) -> (i32, i32, i32, i32) {
+        let margin = margin.max(0);
+        let ear = self.ear.max(0);
+        let (max_w, max_h) = (max_w.max(0), max_h.max(0));
+        let l = (self.x0.min(self.x1) - ear - margin).min(max_w);
+        let t = (self.y0.min(self.y1) - margin).min(max_h);
+        let r = (self.x1.max(self.x0) + ear + margin).clamp(l, max_w);
+        let b = (self.y1.max(self.y0) + margin).clamp(t, max_h);
+        (l, t, r, b)
+    }
 }
 
 #[cfg(test)]
@@ -135,5 +157,39 @@ mod tests {
     fn an_empty_or_inverted_rect_contains_nothing() {
         assert!(!Shape { x0: 10, y0: 10, x1: 10, y1: 40, ..plain() }.contains(10, 20));
         assert!(!Shape { x0: 50, y0: 10, x1: 10, y1: 40, ..plain() }.contains(20, 20));
+    }
+
+    #[test]
+    fn the_bounding_rect_is_much_tighter_than_the_whole_window_but_clears_the_shape() {
+        let s = plain();
+        let (l, t, r, b) = s.bounding_rect(4, 2000, 1200);
+        assert_eq!((l, t, r, b), (-4, -4, 104, 44), "widened by the margin on every side, no ears here");
+        // nothing of the shape, corners included, sits outside this rect
+        for &(x, y) in &[(0, 0), (100, 0), (0, 40), (100, 40), (50, 20)] {
+            assert!(l <= x && x <= r && t <= y && y <= b);
+        }
+        assert!(r < 2000 && b < 1200, "nowhere near the whole oversized window (#35)");
+    }
+
+    #[test]
+    fn the_bounding_rect_reaches_past_x0_and_x1_for_the_ears() {
+        let s = Shape { x0: 50, y0: 0, x1: 150, y1: 40, top: 0, bottom: 0, ear: 16 };
+        let (l, t, r, b) = s.bounding_rect(2, 2000, 1200);
+        assert_eq!((l, t, r, b), (50 - 16 - 2, -2, 150 + 16 + 2, 42));
+    }
+
+    #[test]
+    fn the_bounding_rect_never_claims_more_than_the_window_has_and_never_turns_inside_out() {
+        let s = Shape { x0: -5, y0: -5, x1: 100, y1: 40, top: 20, bottom: 20, ear: 0 };
+        let (l, t, r, b) = s.bounding_rect(10, 90, 30);
+        // a side that widens past 0 is left as it is (Windows clips that on its own); the far edge never exceeds the window
+        assert!(l <= r && r <= 90);
+        assert!(t <= b && b <= 30);
+    }
+
+    #[test]
+    fn a_margin_of_zero_still_clamps_to_a_window_smaller_than_the_shape() {
+        let s = plain();
+        assert_eq!(s.bounding_rect(0, 60, 20), (0, 0, 60, 20));
     }
 }
