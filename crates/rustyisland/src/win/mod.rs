@@ -8,6 +8,7 @@ pub mod devices;
 pub mod cover;
 pub mod image;
 pub mod instance;
+pub mod lockkeys;
 pub mod log;
 pub mod media;
 pub mod osd;
@@ -49,6 +50,8 @@ pub enum Event {
     Brightness(f32),
     /// System battery, locale 12h/24h time, date, and calendar names.
     SysInfo(sysinfo::SysInfo),
+    /// Caps/Num/Scroll Lock toggled (#34).
+    LockKeys(lockkeys::LockKeys),
     /// Rusty calendar `.ics` feed snapshot.
     Calendar {
         has_feeds: bool,
@@ -89,9 +92,12 @@ pub fn kept(ev: &Event) -> Option<Event> {
     match ev {
         // without the flag that shows the volume overlay
         Event::Volume { level, muted, .. } => Some(Event::Volume { level: *level, muted: *muted, external: false }),
-        Event::SysInfo(_) | Event::Calendar { .. } | Event::ToastAccess(_) | Event::Devices(_) | Event::Media(_) => {
-            Some(ev.clone())
-        }
+        Event::SysInfo(_)
+        | Event::LockKeys(_)
+        | Event::Calendar { .. }
+        | Event::ToastAccess(_)
+        | Event::Devices(_)
+        | Event::Media(_) => Some(ev.clone()),
         _ => None,
     }
 }

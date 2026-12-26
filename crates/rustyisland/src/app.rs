@@ -55,6 +55,14 @@ const BADGE_FG: u32 = 0x1a1204;
 enum OsdKind {
     Volume { muted: bool },
     Brightness,
+    LockKey { key: LockKeyKind, on: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LockKeyKind {
+    Caps,
+    Num,
+    Scroll,
 }
 
 fn pick_font(installed: &[String], candidates: &[&str], fallback: &str) -> SharedString {
@@ -379,6 +387,7 @@ pub fn run() {
             win::volume::spawn(events.clone());
             win::brightness::spawn(events.clone());
             win::sysinfo::spawn(events.clone());
+            win::lockkeys::spawn(events.clone());
             win::calendar::spawn(events.clone());
             win::osd::spawn();
             win::devices::spawn(events.clone());
@@ -689,6 +698,8 @@ struct IslandView {
     cal_month: bool,
     /// System battery, 12h/24h locale time, date, and calendar names.
     sysinfo: SysInfo,
+    /// Caps/Num/Scroll Lock toggle state, for the lock-key OSD (#34).
+    lock_keys: win::lockkeys::LockKeys,
     /// Countdown timer state machine.
     timer: Timer,
     timer_done_until: f64,
@@ -829,6 +840,7 @@ impl IslandView {
             ui_font.as_ref(),
         );
         let sysinfo = win::sysinfo::read_now();
+        let lock_keys = win::lockkeys::read_now();
         let catalog = load_catalog();
 
         let mut clip_images: HashMap<u64, (Vec<u8>, Arc<win::image::Raw>)> = HashMap::new();
@@ -976,6 +988,7 @@ impl IslandView {
             cal_selected: None,
             cal_month: false,
             sysinfo,
+            lock_keys,
             timer: Timer::new(),
             timer_done_until: 0.0,
             focus_timer: Timer::focus(),
@@ -1381,6 +1394,25 @@ impl IslandView {
                             self.osd_val.retarget(now, target, Spring::new(32.0, 1.0));
                         } else {
                             self.osd_val = Anim::new(target, Spring::new(32.0, 1.0));
+                        }
+                    }
+                }
+                Event::LockKeys(keys) => {
+                    // Only ever one real toggle per event (the watcher itself only sends on a change), but check in a
+                    // fixed order in case more than one somehow flipped between polls (e.g. right at startup).
+                    let changed = [
+                        (self.lock_keys.caps != keys.caps).then_some((LockKeyKind::Caps, keys.caps)),
+                        (self.lock_keys.num != keys.num).then_some((LockKeyKind::Num, keys.num)),
+                        (self.lock_keys.scroll != keys.scroll).then_some((LockKeyKind::Scroll, keys.scroll)),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .next();
+                    self.lock_keys = keys;
+                    if let Some((key, on)) = changed {
+                        if !self.island.hidden_by_fullscreen() && self.osd_here() {
+                            self.osd_kind = Some(OsdKind::LockKey { key, on });
+                            self.osd_until = now + 2.2;
                         }
                     }
                 }
@@ -5804,7 +5836,10 @@ impl IslandView {
         div().flex_1().flex().flex_col().justify_between().gap(px(8.0 * k)).child(main_row).child(bar).child(chips)
     }
 
-    fn osd_content(&self, now: f64) -> impl IntoElement {
+    fn osd_content(&self, now: f64) -> AnyElement {
+        if let Some(OsdKind::LockKey { key, on }) = self.osd_kind {
+            return self.lock_key_osd_content(key, on).into_any_element();
+        }
         let k = self.layout.scale;
         let p = self.pal;
         let val = self.osd_val.value(now).clamp(0.0, 1.0) as f32;
@@ -5860,6 +5895,34 @@ impl IslandView {
                     .text_size(px(11.5 * k))
                     .text_color(rgb(p.text))
                     .child(label),
+            )
+            .into_any_element()
+    }
+
+    /// A toggle (not a level), so no slider bar: just the key's icon, its name, and on/off (#34).
+    fn lock_key_osd_content(&self, key: LockKeyKind, on: bool) -> impl IntoElement {
+        let k = self.layout.scale;
+        let p = self.pal;
+        let (icon_path, name) = match key {
+            LockKeyKind::Caps => (IconName::ArrowUpToLine.path(), self.tr("Caps Lock")),
+            LockKeyKind::Num => (IconName::Hash.path(), self.tr("Num Lock")),
+            LockKeyKind::Scroll => (IconName::LockKeyhole.path(), self.tr("Scroll Lock")),
+        };
+        div()
+            .size_full()
+            .px(px(11.0 * k))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(9.0 * k))
+            .child(Self::icon(icon_path, 14.5 * k, if on { p.text } else { p.dim }))
+            .child(div().flex_1().text_size(px(11.5 * k)).text_color(rgb(p.text)).child(name))
+            .child(
+                div()
+                    .text_size(px(11.5 * k))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(if on { ACCENT } else { p.dim }))
+                    .child(if on { self.tr("On") } else { self.tr("Off") }),
             )
     }
 
