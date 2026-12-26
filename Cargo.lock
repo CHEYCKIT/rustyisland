@@ -3447,7 +3447,7 @@ dependencies = [
 
 [[package]]
 name = "island-core"
-version = "0.7.7"
+version = "0.7.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -5718,7 +5718,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rustyisland"
-version = "0.7.7"
+version = "0.7.8"
 dependencies = [
  "gpui-kit",
  "image",
