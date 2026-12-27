@@ -390,6 +390,9 @@ pub fn run() {
             win::lockkeys::spawn(events.clone());
             win::calendar::spawn(events.clone());
             win::osd::spawn();
+            // Turns Windows' own banners and notification sounds off when the settings ask for it; a no-op otherwise.
+            let startup = read_settings().unwrap_or_default();
+            win::quiet::spawn(startup.hide_windows_banners, startup.mute_windows_sounds);
             win::devices::spawn(events.clone());
             let media_cmd = win::media::spawn(events.clone());
             win::CLIPBOARD_ON.store(true, Ordering::Relaxed);
@@ -2047,6 +2050,11 @@ impl IslandView {
         }
         if self.settings.start_with_windows != before.start_with_windows {
             win::startup::set(self.settings.start_with_windows);
+        }
+        if (self.settings.hide_windows_banners, self.settings.mute_windows_sounds)
+            != (before.hide_windows_banners, before.mute_windows_sounds)
+        {
+            win::quiet::set(self.settings.hide_windows_banners, self.settings.mute_windows_sounds);
         }
         if self.settings.clipboard_persist && !before.clipboard_persist {
             self.save_history();
@@ -4444,6 +4452,13 @@ impl IslandView {
                 |s| s.hide_on_maximized = !s.hide_on_maximized,
             ))
             .child(self.toggle(
+                "t-win-banners",
+                self.tr("Hide Windows banners"),
+                s.hide_windows_banners,
+                cx,
+                |s| s.hide_windows_banners = !s.hide_windows_banners,
+            ))
+            .child(self.toggle(
                 "t-pause",
                 self.tr("Pause other players"),
                 s.music_pause_others,
@@ -4499,6 +4514,13 @@ impl IslandView {
                         Monitor::Every => Monitor::Primary,
                     }
                 },
+            ))
+            .child(self.toggle(
+                "t-win-sounds",
+                self.tr("Mute Windows sounds"),
+                s.mute_windows_sounds,
+                cx,
+                |s| s.mute_windows_sounds = !s.mute_windows_sounds,
             ));
         let mut idle_row = div()
             .w_full()

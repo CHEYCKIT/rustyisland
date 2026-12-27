@@ -14,6 +14,7 @@ pub mod media;
 pub mod osd;
 pub mod owner;
 pub mod players;
+pub mod quiet;
 pub mod sound;
 pub mod startup;
 pub mod sysinfo;

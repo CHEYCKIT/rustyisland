@@ -10,7 +10,8 @@ mod win;
 #[cfg(windows)]
 fn main() {
     app::run();
-    // The OSD watchdog minimized the shell's volume/brightness host; hand it back on the way out.
+    // Put back Windows' own notification banners and sounds, and the shell's volume/brightness hosts, on the way out.
+    win::quiet::shutdown();
     win::osd::shutdown();
 }
 

@@ -11,7 +11,7 @@ It sits at the top of the screen and opens when you hover it. Five things, done 
 - **Calendar**: reads rustyfiles' cached calendar (`%APPDATA%\rustyfiles\calendar*.ics`) with a week strip and upcoming reminder display in the closed notch.
 - **Timer**: countdown timer with presets, quick adjustments, completion chime, and a compact mini-notch countdown while running.
   - **Focus**: one countdown with no break rounds. Notification pop-ups are held while it runs; the notifications still arrive in their tab.
-- **Notifications**: Windows toasts appear in the island with app icons instead of as pop-ups, and peek even while hidden in full screen, maximized, or Always hide mode.
+- **Notifications**: Windows toasts appear in the island with app icons, and peek even while hidden in full screen, maximized, or Always hide mode. Two switches hide Windows' own banners and mute its notification sounds.
 - **Clipboard**: a searchable history of copied text and images, with thumbnails and pins. Click an entry to copy it again.
 
 ## Screenshots
@@ -39,9 +39,17 @@ Open on hover:
 
 ## Notifications: turn Windows' pop-ups off
 
-rustyisland reads the toasts Windows receives. It cannot stop Windows from also showing them, so you get each one twice
-unless you switch Windows' pop-ups off: **Settings › System › Notifications › Notification banners** (per app, or turn the
-banners off for all). Notifications still reach the Action Center and rustyisland.
+rustyisland reads the toasts Windows receives. Windows also shows them itself, so you get each one twice unless you switch
+Windows' pop-ups off. Two switches in Settings do it for you while rustyisland runs:
+
+- **Hide Windows banners** turns "Show notification banners" off for every app (including apps that notify for the first
+  time once Windows has their key). The values it changed come back when you switch it off or when rustyisland exits.
+- **Mute Windows sounds** turns "Allow notifications to play sounds" off while rustyisland runs, and puts it back on exit.
+  The island's own **Sound** switch, beside the idle choices, plays its built-in chime instead.
+
+Neither turns the notifications themselves off: they still reach the Action Center and rustyisland. You can also set them
+by hand under **Settings › System › Notifications**; a brand-new app's very first toast may still show its banner once
+before the island can turn it off.
 
 ## Device batteries
 
