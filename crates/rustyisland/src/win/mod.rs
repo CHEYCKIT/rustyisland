@@ -14,6 +14,7 @@ pub mod media;
 pub mod osd;
 pub mod owner;
 pub mod players;
+pub mod shelf;
 pub mod sound;
 pub mod startup;
 pub mod sysinfo;
@@ -75,6 +76,10 @@ pub enum Event {
     /// The clipboard history changed on one island (pin/remove): the others apply the same edit.
     HistoryPin { id: u64, pinned: bool },
     HistoryRemove { id: u64 },
+    /// Shelf changed on one island: keep every monitor's shelf in sync (#44).
+    ShelfAdd(Vec<std::path::PathBuf>),
+    ShelfRemove(u64),
+    ShelfClear,
     Quit,
 }
 

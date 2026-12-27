@@ -11,6 +11,8 @@ pub enum Tab {
     Timer,
     Notifications,
     Clipboard,
+    /// Temporary file drop shelf (NotchPixel-style).
+    Shelf,
     /// Battery levels of connected devices.
     Devices,
     /// The gear: the island's own settings. Always available.
@@ -72,6 +74,8 @@ pub struct Island {
     held: bool,
     maximized: bool,
     pinned: bool,
+    /// Tucked into a tiny sliver at the top edge on right-click so the user can click behind it (#45).
+    tucked: bool,
     pointer_inside: bool,
     /// Shown on purpose while hidden: the pointer reached the wake strip, so the island answers it.
     revealed: bool,
@@ -90,6 +94,7 @@ impl Island {
             held: false,
             maximized: false,
             pinned: false,
+            tucked: false,
             pointer_inside: false,
             revealed: false,
             hover_since: None,
@@ -108,6 +113,30 @@ impl Island {
 
     pub fn pinned(&self) -> bool {
         self.pinned
+    }
+
+    pub fn tucked(&self) -> bool {
+        self.tucked
+    }
+
+    /// Tucks the island into a minimal edge sliver (`true`) or restores it (`false`) (#45).
+    pub fn set_tucked(&mut self, on: bool) {
+        if self.tucked == on {
+            return;
+        }
+        self.tucked = on;
+        if on {
+            self.mode = Mode::Closed;
+            self.pinned = false;
+            self.revealed = false;
+            self.hover_since = None;
+            self.leave_since = None;
+            self.peek_until = None;
+        }
+    }
+
+    pub fn toggle_tucked(&mut self) {
+        self.set_tucked(!self.tucked);
     }
 
     /// Hidden specifically by a full-screen program (the user's switch).
@@ -164,6 +193,9 @@ impl Island {
         self.pointer_inside = inside;
         if inside {
             self.leave_since = None;
+            if self.tucked {
+                return;
+            }
             // Not over a full-screen program (#21): a game that steers its camera with the mouse sweeps the pointer over
             // the top edge all the time, and every sweep woke the island and took the game's focus. The user's switch
             // says "hide in full screen", so it stays hidden there: a notification still peeks, the pin still shows it.
@@ -188,8 +220,12 @@ impl Island {
         }
     }
 
-    /// A click on the closed or peeking island opens it at once.
+    /// A click on the closed or peeking island opens it at once. Clicking a tucked sliver restores it first.
     pub fn click(&mut self, _now: f64) {
+        if self.tucked {
+            self.tucked = false;
+            return;
+        }
         if self.visible() && self.mode != Mode::Open {
             self.open();
         }
@@ -225,6 +261,7 @@ impl Island {
 
     /// Opens the island on explicit user request (e.g. launching `rustyisland.exe` again to open Settings), even while hidden.
     pub fn reveal_and_open(&mut self) {
+        self.tucked = false;
         if self.hidden() {
             self.revealed = true;
         }
@@ -287,7 +324,11 @@ impl Island {
     }
 
     /// A new notification: peeks even while hidden (fullscreen or maximized); an open island just keeps showing (its list grows).
+    /// Tucked mode suppresses peeks so clicks near the top edge are never blocked (#45).
     pub fn notification(&mut self, now: f64) {
+        if self.tucked {
+            return;
+        }
         match self.mode {
             Mode::Closed | Mode::Peek => {
                 self.mode = Mode::Peek;
@@ -816,5 +857,32 @@ mod tests {
             Some(0.18),
             "the rest started at the first move in"
         );
+    }
+
+    #[test]
+    fn tucked_mode_ignores_hover_and_peek_until_restored() {
+        let mut i = island();
+        i.click(0.0);
+        assert_eq!(i.mode(), Mode::Open);
+
+        i.set_tucked(true);
+        assert!(i.tucked());
+        assert_eq!(i.mode(), Mode::Closed);
+
+        i.pointer(1.0, true);
+        i.tick(10.0);
+        assert_eq!(i.mode(), Mode::Closed, "hovering a tucked sliver never opens it");
+
+        i.notification(11.0);
+        assert_eq!(i.mode(), Mode::Closed, "notifications never peek over a tucked sliver");
+
+        // Clicking restores without immediately covering the window behind
+        i.click(12.0);
+        assert!(!i.tucked());
+        assert_eq!(i.mode(), Mode::Closed);
+
+        // Next click opens normally
+        i.click(13.0);
+        assert_eq!(i.mode(), Mode::Open);
     }
 }

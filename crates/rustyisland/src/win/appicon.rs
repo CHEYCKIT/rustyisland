@@ -289,7 +289,7 @@ unsafe fn bitmap_pixels(hbm: HBITMAP) -> Option<Arc<Raw>> {
     }
 }
 
-unsafe fn icon_pixels(icon: HICON) -> Option<Arc<Raw>> {
+pub(crate) unsafe fn icon_pixels(icon: HICON) -> Option<Arc<Raw>> {
     unsafe {
         let mut ii = ICONINFO::default();
         GetIconInfo(icon, &mut ii).ok()?;

@@ -33,8 +33,7 @@ impl Backdrop {
     pub const ALL: [Backdrop; 5] = [Backdrop::HyperGlass, Backdrop::Mica, Backdrop::MicaAlt, Backdrop::Acrylic, Backdrop::Solid];
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Monitor {
     /// The monitor Windows calls the main one.
     #[default]
@@ -43,6 +42,64 @@ pub enum Monitor {
     FollowPointer,
     /// A closed island at the top of every monitor; a notification peeks on all of them.
     Every,
+    /// One specific monitor by its 1-based position sorted left-to-right, top-to-bottom.
+    Specific(usize),
+}
+
+impl Monitor {
+    /// Cycles through the monitor modes, including each connected display when two or more are present (#46).
+    pub fn next(self, display_count: usize) -> Self {
+        match self {
+            Monitor::Primary => Monitor::FollowPointer,
+            Monitor::FollowPointer => Monitor::Every,
+            Monitor::Every => {
+                if display_count >= 2 {
+                    Monitor::Specific(1)
+                } else {
+                    Monitor::Primary
+                }
+            }
+            Monitor::Specific(n) => {
+                if n < display_count {
+                    Monitor::Specific(n + 1)
+                } else {
+                    Monitor::Primary
+                }
+            }
+        }
+    }
+}
+
+impl Serialize for Monitor {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Monitor::Primary => s.serialize_str("primary"),
+            Monitor::FollowPointer => s.serialize_str("follow-pointer"),
+            Monitor::Every => s.serialize_str("every"),
+            Monitor::Specific(n) => s.serialize_str(&format!("display-{n}")),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Monitor {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(d)?;
+        match raw.as_str() {
+            "primary" => Ok(Monitor::Primary),
+            "follow-pointer" => Ok(Monitor::FollowPointer),
+            "every" => Ok(Monitor::Every),
+            other => {
+                if let Some(num) = other.strip_prefix("display-") {
+                    if let Ok(n) = num.parse::<usize>()
+                        && n >= 1
+                    {
+                        return Ok(Monitor::Specific(n));
+                    }
+                }
+                Err(serde::de::Error::custom(format!("unknown monitor value: {raw}")))
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -277,7 +334,7 @@ impl Settings {
     /// The main tabs, always shown in order.
     pub fn tabs(&self) -> Vec<crate::state::Tab> {
         use crate::state::Tab;
-        vec![Tab::Music, Tab::Calendar, Tab::Timer, Tab::Notifications, Tab::Clipboard, Tab::Devices]
+        vec![Tab::Music, Tab::Calendar, Tab::Timer, Tab::Notifications, Tab::Clipboard, Tab::Shelf, Tab::Devices]
     }
 }
 
@@ -386,7 +443,33 @@ mod tests {
     fn all_tabs_are_always_enabled_even_with_legacy_toml() {
         use crate::state::Tab;
         let legacy = Settings::parse("music = false\nnotifications = false\nclipboard = false\n").unwrap();
-        assert_eq!(legacy.tabs(), vec![Tab::Music, Tab::Calendar, Tab::Timer, Tab::Notifications, Tab::Clipboard, Tab::Devices]);
-        assert_eq!(Settings::default().tabs(), vec![Tab::Music, Tab::Calendar, Tab::Timer, Tab::Notifications, Tab::Clipboard, Tab::Devices]);
+        assert_eq!(legacy.tabs(), vec![Tab::Music, Tab::Calendar, Tab::Timer, Tab::Notifications, Tab::Clipboard, Tab::Shelf, Tab::Devices]);
+        assert_eq!(Settings::default().tabs(), vec![Tab::Music, Tab::Calendar, Tab::Timer, Tab::Notifications, Tab::Clipboard, Tab::Shelf, Tab::Devices]);
+    }
+
+    #[test]
+    fn specific_monitor_round_trips_and_cycles() {
+        for m in [Monitor::Primary, Monitor::FollowPointer, Monitor::Every, Monitor::Specific(1), Monitor::Specific(2), Monitor::Specific(3)] {
+            let s = Settings { monitor: m, ..Settings::default() };
+            assert_eq!(Settings::parse(&s.to_toml()).unwrap().monitor, m);
+        }
+        assert!(Settings::parse("monitor = \"display-0\"").is_err());
+        assert!(Settings::parse("monitor = \"display-x\"").is_err());
+
+        // Single display skips Specific
+        assert_eq!(Monitor::Primary.next(1), Monitor::FollowPointer);
+        assert_eq!(Monitor::FollowPointer.next(1), Monitor::Every);
+        assert_eq!(Monitor::Every.next(1), Monitor::Primary);
+
+        // Two displays include display 1 & 2
+        assert_eq!(Monitor::Every.next(2), Monitor::Specific(1));
+        assert_eq!(Monitor::Specific(1).next(2), Monitor::Specific(2));
+        assert_eq!(Monitor::Specific(2).next(2), Monitor::Primary);
+
+        // Three displays
+        assert_eq!(Monitor::Every.next(3), Monitor::Specific(1));
+        assert_eq!(Monitor::Specific(1).next(3), Monitor::Specific(2));
+        assert_eq!(Monitor::Specific(2).next(3), Monitor::Specific(3));
+        assert_eq!(Monitor::Specific(3).next(3), Monitor::Primary);
     }
 }

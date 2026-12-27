@@ -21,6 +21,7 @@ pub mod notifications;
 pub mod portable;
 pub mod settings;
 pub mod shape;
+pub mod shelf;
 pub mod state;
 pub mod stopwatch;
 pub mod timer;

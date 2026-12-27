@@ -33,6 +33,7 @@ use island_core::media::{self, AppFilter, AutoPause};
 use island_core::motion::{Anim, Spring};
 use island_core::notifications::{Feed, Notif, ago, is_own, own_id};
 use island_core::settings::{Backdrop, ClipLayout, FilterMode, IdleNotch, Monitor, ProgressStyle, Settings, Style, TimerView};
+use island_core::shelf::{self, Shelf};
 use island_core::waveform::{self, BeatDetector};
 use island_core::stopwatch::{self, Stopwatch};
 use island_core::state::{Island, Mode, Tab, Timing};
@@ -489,6 +490,18 @@ fn open_island(
     }
 }
 
+/// Displays sorted left-to-right, top-to-bottom so `Monitor::Specific(1..)` always refers to the same physical monitor (#46).
+fn sorted_displays(app: &App) -> Vec<Rc<dyn PlatformDisplay>> {
+    let mut displays = app.displays();
+    displays.sort_by(|a, b| {
+        let (ba, bb) = (a.bounds(), b.bounds());
+        f32::from(ba.origin.x)
+            .total_cmp(&f32::from(bb.origin.x))
+            .then_with(|| f32::from(ba.origin.y).total_cmp(&f32::from(bb.origin.y)))
+    });
+    displays
+}
+
 /// Makes the open island windows match the Monitor setting and the connected displays:
 /// "every monitor" keeps one per display, the others keep a single island (which moves itself
 /// under "follows pointer"). Runs at startup and every couple of seconds for display changes.
@@ -506,7 +519,7 @@ fn reconcile(
         None if wins.borrow().is_empty() => load_settings(),
         None => return,
     };
-    let displays = app.displays();
+    let displays = sorted_displays(app);
     let primary_id = app.primary_display().map(|d| d.id());
 
     // Which display each open window is actually on (it can move under "follows pointer").
@@ -529,6 +542,12 @@ fn reconcile(
             .or(primary_id)
             .into_iter()
             .collect(),
+        Monitor::Specific(n) => displays
+            .get(n.saturating_sub(1))
+            .map(|d| d.id())
+            .or(primary_id)
+            .into_iter()
+            .collect(),
     };
 
     // Close windows on displays that are gone or no longer wanted.
@@ -542,12 +561,13 @@ fn reconcile(
     }
 
     // Open islands on wanted displays that have none.
+    let single = desired.len() == 1;
     for id in desired {
         if keep.iter().any(|(d, _)| *d == Some(id)) {
             continue;
         }
         if let Some(d) = displays.iter().find(|d| d.id() == id) {
-            if let Some(h) = open_island(app, d, shared, theme, owner_pid, Some(id) == primary_id) {
+            if let Some(h) = open_island(app, d, shared, theme, owner_pid, single || Some(id) == primary_id) {
                 keep.push((Some(id), h));
             }
         }
@@ -666,7 +686,12 @@ struct IslandView {
     notif_scroll: ScrollHandle,
     device_scroll: ScrollHandle,
     clip_scroll: ScrollHandle,
+    shelf_scroll: ScrollHandle,
     settings_scroll: ScrollHandle,
+    /// Temporary NotchPixel-style file drop shelf (#44).
+    shelf: Shelf,
+    shelf_icons: HashMap<PathBuf, Arc<win::image::Raw>>,
+    drag_hover_until: f64,
     pin_hover: bool,
     seek_hover: Option<f32>,
     /// Briefly show the mini bar when the song changes.
@@ -967,7 +992,11 @@ impl IslandView {
             notif_scroll: ScrollHandle::new(),
             device_scroll: ScrollHandle::new(),
             clip_scroll: ScrollHandle::new(),
+            shelf_scroll: ScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
+            shelf: Shelf::new(),
+            shelf_icons: HashMap::new(),
+            drag_hover_until: 0.0,
             pin_hover: false,
             seek_hover: None,
             mini_flash: 0.0,
@@ -1457,6 +1486,7 @@ impl IslandView {
                         }
                         Some(2) => self.island.toggle_pin(now),
                         Some(3) => cx.quit(),
+                        Some(4) => self.island.set_tucked(true),
                         _ => {}
                     }
                 }
@@ -1570,6 +1600,18 @@ impl IslandView {
                 Event::HistoryRemove { id } => {
                     self.history.remove(id);
                     self.prune_clip_images();
+                }
+                Event::ShelfAdd(paths) => {
+                    self.apply_shelf_paths(paths);
+                }
+                Event::ShelfRemove(id) => {
+                    self.shelf.remove(id);
+                    self.prune_shelf_icons();
+                }
+                Event::ShelfClear => {
+                    self.shelf.clear();
+                    self.shelf_icons.clear();
+                    self.prune_imgs();
                 }
                 Event::Quit => {
                     cx.quit();
@@ -1685,6 +1727,7 @@ impl IslandView {
             .flatten()
             .map(|a| Arc::as_ptr(a) as usize)
             .chain(self.toast_icons.values().map(|a| Arc::as_ptr(a) as usize))
+            .chain(self.shelf_icons.values().map(|a| Arc::as_ptr(a) as usize))
             .chain(
                 self.clip_images
                     .values()
@@ -1806,11 +1849,46 @@ impl IslandView {
         [&self.focus_timer, &self.timer].into_iter().find(|t| t.phase() == TimerPhase::Running)
     }
 
+    fn apply_shelf_paths(&mut self, paths: Vec<PathBuf>) {
+        for path in paths {
+            let Some((is_dir, size)) = win::shelf::inspect(&path) else {
+                continue;
+            };
+            if self.shelf.add(path.clone(), is_dir, size).is_some()
+                && !self.shelf_icons.contains_key(&path)
+            {
+                if let Some(raw) = win::shelf::file_icon(&path) {
+                    self.keep_img(&raw);
+                    self.shelf_icons.insert(path, raw);
+                }
+            }
+        }
+        self.prune_shelf_icons();
+    }
+
+    fn prune_shelf_icons(&mut self) {
+        let live_paths: HashSet<PathBuf> = self.shelf.items().iter().map(|it| it.path.clone()).collect();
+        self.shelf_icons.retain(|p, _| live_paths.contains(p));
+        self.prune_imgs();
+    }
+
+    fn add_shelf_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        self.island.set_tucked(false);
+        self.island.select_tab(Tab::Shelf);
+        self.island.reveal_and_open();
+        self.tx.send(Event::ShelfAdd(paths));
+        cx.notify();
+    }
+
     fn rows_in_tab(&self) -> usize {
         match self.island.tab() {
             Tab::Notifications => self.feed.len(),
             Tab::Devices => self.devices.len() + usize::from(self.pc_battery().is_some()),
             Tab::Clipboard => self.clip_entries().len(),
+            Tab::Shelf => self.shelf.len(),
             _ => 1,
         }
     }
@@ -1859,6 +1937,18 @@ impl IslandView {
 
     fn live(&self, now: f64, strip: bool) -> Layout {
         let mut l = self.layout;
+        if self.island.tucked() {
+            let k = l.scale;
+            let tw = (geometry::TUCKED_SIZE.0 * k).round();
+            let th = (geometry::TUCKED_SIZE.1 * k).round();
+            l.closed = RectF::new(((l.window.w - tw) / 2.0).round(), 0.0, tw, th);
+            l.mini = l.closed;
+            l.osd = l.closed;
+            l.closed_radii = (0.0, th);
+            let h = (self.oh.value(now) as f32).clamp(32.0, l.open.h);
+            l.open = RectF::new(l.open.x, l.open.y, l.open.w, h);
+            return l;
+        }
         if strip && self.island.hidden() {
             // While hidden, closed/mini collapse to the thin top wake strip so reveal and hide animate smoothly out of y = 0.
             let w = geometry::wake_zone(&l);
@@ -2897,6 +2987,7 @@ impl IslandView {
                 Tab::Timer => ("tab-timer", IconName::Timer.path()),
                 Tab::Notifications => ("tab-notif", IconName::Bell.path()),
                 Tab::Clipboard => ("tab-clip", IconName::Clipboard.path()),
+                Tab::Shelf => ("tab-shelf", "icons/inbox.svg".into()),
                 Tab::Devices => ("tab-devices", "icons/bluetooth.svg".into()),
                 Tab::Settings => ("tab-settings", IconName::Settings.path()),
             };
@@ -3047,6 +3138,7 @@ impl IslandView {
             Tab::Timer => self.timer_body(now, cx).into_any_element(),
             Tab::Notifications => self.notifications_body(window, cx).into_any_element(),
             Tab::Clipboard => self.clipboard_body(cx).into_any_element(),
+            Tab::Shelf => self.shelf_body(now, cx).into_any_element(),
             Tab::Devices => self.devices_body().into_any_element(),
             Tab::Settings => self.settings_body(cx).into_any_element(),
         }
@@ -4345,7 +4437,7 @@ impl IslandView {
         label: impl Into<SharedString>,
         on: bool,
         cx: &mut Context<Self>,
-        f: fn(&mut Settings),
+        f: impl Fn(&mut Settings) + 'static,
     ) -> impl IntoElement {
         let k = self.layout.scale;
         let p = self.pal;
@@ -4379,7 +4471,7 @@ impl IslandView {
                     .text_color(rgb(p.text))
                     .child(label.into()),
             )
-            .on_click(cx.listener(move |this, _, window, cx| this.edit(window, cx, f)))
+            .on_click(cx.listener(move |this, _, window, cx| this.edit(window, cx, |s| f(s))))
     }
 
     fn settings_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4483,23 +4575,26 @@ impl IslandView {
                 cx,
                 |s| s.close_with_rustyfiles = !s.close_with_rustyfiles,
             ))
-            .child(self.toggle(
-                "t-monitor",
-                match s.monitor {
-                    Monitor::Primary => self.tr("Monitor: main"),
-                    Monitor::FollowPointer => self.tr("Monitor: follows pointer"),
-                    Monitor::Every => self.tr("Monitor: every monitor"),
-                },
-                true,
-                cx,
-                |s| {
-                    s.monitor = match s.monitor {
-                        Monitor::Primary => Monitor::FollowPointer,
-                        Monitor::FollowPointer => Monitor::Every,
-                        Monitor::Every => Monitor::Primary,
-                    }
-                },
-            ));
+            .child({
+                let display_count = sorted_displays(cx).len();
+                self.toggle(
+                    "t-monitor",
+                    match s.monitor {
+                        Monitor::Primary => self.tr("Monitor: main"),
+                        Monitor::FollowPointer => self.tr("Monitor: follows pointer"),
+                        Monitor::Every => self.tr("Monitor: every monitor"),
+                        Monitor::Specific(n) => {
+                            let ns = n.to_string();
+                            self.trf("Monitor: display {n}", &[Arg::Named("n", &ns)])
+                        }
+                    },
+                    true,
+                    cx,
+                    move |s| {
+                        s.monitor = s.monitor.next(display_count);
+                    },
+                )
+            });
         let mut idle_row = div()
             .w_full()
             .flex()
@@ -5519,7 +5614,322 @@ impl IslandView {
         div().flex_1().flex().flex_col().justify_between().gap(px(6.0 * k)).child(main_row).child(laps)
     }
 
-    /// Right click anywhere on the island: Settings, pin, quit.
+    /// NotchPixel-style temporary file shelf: drop files onto the island, then drag them out, copy, or open (#44).
+    fn shelf_body(&self, now: f64, cx: &mut Context<Self>) -> impl IntoElement {
+        let k = self.layout.scale;
+        let p = self.pal;
+        let drag_over = now < self.drag_hover_until;
+        let border_col = if drag_over { (ACCENT << 8) | 0xd9 } else { p.sep };
+        let drop_bg = if drag_over {
+            (ACCENT << 8) | 0x22
+        } else {
+            p.card
+        };
+
+        if self.shelf.is_empty() {
+            return div()
+                .id("shelf-empty")
+                .flex_1()
+                .w_full()
+                .rounded(px(14.0 * k))
+                .border_1()
+                .border_dashed()
+                .border_color(rgba(border_col))
+                .bg(rgba(drop_bg))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(6.0 * k))
+                .child(
+                    div()
+                        .size(px(38.0 * k))
+                        .rounded_full()
+                        .bg(rgba(if drag_over { (ACCENT << 8) | 0x33 } else { p.chip_off_bg }))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(Self::icon("icons/inbox.svg", 18.0 * k, if drag_over { ACCENT } else { p.text })),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5 * k))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(p.text))
+                        .child(self.tr("Drop files here")),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5 * k))
+                        .text_color(rgb(p.dim))
+                        .child(self.tr("Hold files here, then drag out or copy")),
+                )
+                .into_any_element();
+        }
+
+        let items = self.shelf.items();
+        let count_label = if items.len() == 1 {
+            self.tr("1 file")
+        } else {
+            let ns = items.len().to_string();
+            self.trf("{n} files", &[Arg::Named("n", &ns)])
+        };
+        let all_paths = self.shelf.paths();
+        let copy_paths = all_paths.clone();
+        let drag_paths = all_paths;
+
+        let header = div()
+            .w_full()
+            .flex_none()
+            .h(px(26.0 * k))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .px(px(8.0 * k))
+                    .h(px(20.0 * k))
+                    .rounded_full()
+                    .bg(rgba(p.chip_off_bg))
+                    .flex()
+                    .items_center()
+                    .text_size(px(10.5 * k))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(p.dim))
+                    .child(count_label),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0 * k))
+                    .child(
+                        div()
+                            .id("shelf-copy-all")
+                            .h(px(22.0 * k))
+                            .px(px(8.0 * k))
+                            .rounded_full()
+                            .bg(rgba(p.chip_off_bg))
+                            .hover(|s| s.bg(rgba(p.hover)))
+                            .cursor_pointer()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0 * k))
+                            .text_size(px(10.5 * k))
+                            .text_color(rgb(p.text))
+                            .child(Self::icon("icons/copy.svg", 11.0 * k, p.text))
+                            .child(self.tr("Copy all"))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                win::shelf::copy_files_to_clipboard(&copy_paths);
+                                cx.stop_propagation();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("shelf-drag-all")
+                            .h(px(22.0 * k))
+                            .px(px(8.0 * k))
+                            .rounded_full()
+                            .bg(rgba((ACCENT << 8) | 0x2a))
+                            .hover(|s| s.bg(rgba((ACCENT << 8) | 0x44)))
+                            .cursor_pointer()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0 * k))
+                            .text_size(px(10.5 * k))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(ACCENT))
+                            .child(Self::icon("icons/upload.svg", 11.0 * k, ACCENT))
+                            .child(self.tr("Drag all"))
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                win::shelf::start_drag(drag_paths.clone());
+                                cx.stop_propagation();
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("shelf-clear")
+                            .h(px(22.0 * k))
+                            .px(px(7.0 * k))
+                            .rounded_full()
+                            .hover(|s| s.bg(rgba(p.hover)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_size(px(10.5 * k))
+                            .text_color(rgb(p.dim))
+                            .child(self.tr("Clear"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.tx.send(Event::ShelfClear);
+                                cx.stop_propagation();
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        let tiles = items.iter().map(|it| {
+            let id = it.id;
+            let path = it.path.clone();
+            let drag_path = path.clone();
+            let open_path = path.clone();
+            let sub = if it.is_dir {
+                self.tr("Folder")
+            } else {
+                shelf::format_size(it.size)
+            };
+            let icon_el: AnyElement = if let Some(raw) = self.shelf_icons.get(&path) {
+                if let Some((_, ri)) = self.imgs.get(&(Arc::as_ptr(raw) as usize)) {
+                    img(ri.clone())
+                        .size(px(22.0 * k))
+                        .object_fit(ObjectFit::Contain)
+                        .into_any_element()
+                } else {
+                    Self::icon(if it.is_dir { "icons/folder.svg" } else { "icons/file.svg" }, 16.0 * k, p.text).into_any_element()
+                }
+            } else {
+                Self::icon(if it.is_dir { "icons/folder.svg" } else { "icons/file.svg" }, 16.0 * k, p.text).into_any_element()
+            };
+            div()
+                .id(SharedString::from(format!("shelf-item-{id}")))
+                .w(relative(0.49))
+                .h(px(48.0 * k))
+                .flex_none()
+                .px(px(7.0 * k))
+                .rounded(px(12.0 * k))
+                .bg(rgba(p.card))
+                .hover(|s| s.bg(rgba(p.hover)))
+                .border_1()
+                .border_color(rgba(p.sep))
+                .cursor_pointer()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(7.0 * k))
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    win::shelf::start_drag(vec![drag_path.clone()]);
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .size(px(30.0 * k))
+                        .flex_none()
+                        .rounded(px(8.0 * k))
+                        .bg(rgba(p.chip_off_bg))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon_el),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_size(px(11.0 * k))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(p.text))
+                                .truncate()
+                                .child(it.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(9.5 * k))
+                                .text_color(rgb(p.dim))
+                                .truncate()
+                                .child(sub),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(2.0 * k))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("shelf-open-{id}")))
+                                .size(px(16.0 * k))
+                                .rounded(px(5.0 * k))
+                                .hover(|s| s.bg(rgba(p.chip_off_bg)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(Self::icon("icons/external-link.svg", 10.0 * k, p.dim))
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    win::shelf::open_file(&open_path);
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("shelf-rm-{id}")))
+                                .size(px(16.0 * k))
+                                .rounded(px(5.0 * k))
+                                .hover(|s| s.bg(rgba(p.chip_off_bg)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(Self::icon("icons/x.svg", 10.0 * k, p.dim))
+                                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.tx.send(Event::ShelfRemove(id));
+                                    cx.notify();
+                                })),
+                        ),
+                )
+        });
+
+        let grid = div()
+            .id("shelf-grid")
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .track_scroll(&self.shelf_scroll)
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .content_start()
+            .justify_between()
+            .gap_y(px(6.0 * k))
+            .children(tiles);
+
+        let drop_more = div()
+            .w_full()
+            .flex_none()
+            .h(px(22.0 * k))
+            .rounded(px(8.0 * k))
+            .border_1()
+            .border_dashed()
+            .border_color(rgba(border_col))
+            .bg(rgba(if drag_over { (ACCENT << 8) | 0x20 } else { 0x00000000 }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(10.0 * k))
+            .text_color(rgb(if drag_over { ACCENT } else { p.dim }))
+            .child(self.tr("Drop more files"));
+
+        div()
+            .flex_1()
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0 * k))
+            .child(header)
+            .child(grid)
+            .child(drop_more)
+            .into_any_element()
+    }
+
+    /// Right click anywhere on the island: Settings, pin, mini mode, quit.
     fn context_menu(&mut self, cx: &mut Context<Self>) {
         if self.menu_open {
             return;
@@ -5529,6 +5939,7 @@ impl IslandView {
         let items = vec![
             (1, self.tr("Settings").to_string()),
             (2, if pinned { self.tr("Unpin: let it close") } else { self.tr("Pin: keep it open") }.to_string()),
+            (4, self.tr("Mini mode").to_string()),
             (0, String::new()),
             (3, self.tr("Exit").to_string()),
         ];
@@ -6370,7 +6781,11 @@ impl Render for IslandView {
         let (top, bottom) = geometry::radii(&l, p, r);
         // The ears are drawn by us, outside the glass: over a translucent backdrop they get the same flat tint fill
         // instead of the glass's refraction, but the curve is part of the notch look on every backdrop.
-        let ear = geometry::notch_ear(self.settings.style, k, r);
+        let ear = if self.island.tucked() && p <= 0.5 {
+            0.0
+        } else {
+            geometry::notch_ear(self.settings.style, k, r)
+        };
         let rt = if top > 0.5 { (top * scale).round() as i32 } else { 0 };
         let rb = if bottom > 0.5 { (bottom * scale).round() as i32 } else { 0 };
         let ear_px = if ear > 0.5 && rt == 0 { (ear * scale).round() as i32 } else { 0 };
@@ -6421,8 +6836,37 @@ impl Render for IslandView {
             .rounded_br(px(bottom))
             .overflow_hidden()
             .text_size(px(12.5 * k))
-            .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| this.context_menu(cx)))
+            .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
+                if this.island.tucked() {
+                    this.island.set_tucked(false);
+                    cx.notify();
+                } else if this.island.mode() != Mode::Open {
+                    this.island.set_tucked(true);
+                    cx.notify();
+                } else {
+                    this.context_menu(cx);
+                }
+            }))
+            .on_drag_move::<ExternalPaths>(cx.listener(|this, _, _, cx| {
+                let now = this.now();
+                this.drag_hover_until = now + 0.35;
+                if this.island.tucked() {
+                    this.island.set_tucked(false);
+                }
+                this.island.select_tab(Tab::Shelf);
+                this.island.reveal_and_open();
+                cx.notify();
+            }))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.drag_hover_until = 0.0;
+                this.add_shelf_paths(paths.paths().to_vec(), cx);
+            }))
             .on_click(cx.listener(|this, _, window, cx| {
+                if this.island.tucked() {
+                    this.island.set_tucked(false);
+                    cx.notify();
+                    return;
+                }
                 if this.island.mode() == Mode::Peek {
                     if let Some(id) = this.feed.latest().map(|n| n.id) {
                         this.open_notif(id, window, cx);
@@ -6486,6 +6930,18 @@ impl Render for IslandView {
                 div().into_any_element()
             };
             shape = shape.child(div().size_full().opacity(mini_alpha).child(content));
+        } else if self.island.tucked() {
+            let dot = self.current_row().is_some_and(|r| r.playing);
+            shape = shape.child(
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(dot, |d| {
+                        d.child(div().size(px(3.0 * k)).rounded_full().bg(rgb(ACCENT)))
+                    }),
+            );
         } else if !self.island.hidden() {
             if let Some(idle) = self.idle_content() {
                 shape = shape.child(

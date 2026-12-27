@@ -62,6 +62,8 @@ pub const MINI_SIZE: (f32, f32) = (248.0, 30.0);
 pub const OSD_SIZE: (f32, f32) = (256.0, 34.0);
 /// The closed island while a timer is running.
 pub const TIMER_MINI_SIZE: (f32, f32) = (212.0, 30.0);
+/// The closed island while tucked into mini mode at the top edge (#45).
+pub const TUCKED_SIZE: (f32, f32) = (72.0, 5.0);
 /// Peek: the closed island widened to show a new notification.
 pub const PEEK_SIZE: (f32, f32) = (360.0, 62.0);
 /// The transparent margin around the open island for its shadow / spring overshoot.
@@ -142,6 +144,8 @@ pub fn open_height(tab: crate::state::Tab, items: usize) -> f32 {
             (bar + 12.0 + clear + 64.0 * items.clamp(1, 5) as f32).clamp(136.0, OPEN_SIZE.1)
         }
         Tab::Clipboard => (bar + 12.0 + 36.0 + 38.0 * items.clamp(1, 8) as f32).clamp(168.0, OPEN_SIZE.1),
+        Tab::Shelf if items == 0 => 178.0,
+        Tab::Shelf => (bar + 12.0 + 34.0 + 54.0 * items.div_ceil(2).clamp(1, 3) as f32 + 30.0).clamp(182.0, OPEN_SIZE.1),
         // nothing to list: room for the explanation; else one row each, or two columns from four on
         Tab::Devices if items == 0 => 150.0,
         Tab::Devices => {
