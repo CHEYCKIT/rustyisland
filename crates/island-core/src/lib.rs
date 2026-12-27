@@ -19,6 +19,7 @@ pub mod media;
 pub mod motion;
 pub mod notifications;
 pub mod portable;
+pub mod quiet;
 pub mod settings;
 pub mod shape;
 pub mod state;

@@ -158,6 +158,13 @@ pub struct Settings {
     /// The island's own sound for a new notification (#27), for those who turn Windows' banners off. Off by default:
     /// with banners on, Windows already plays one.
     pub notification_sound: bool,
+    /// Hides Windows' own notification banners while the island shows them in its place: ShowBanner = 0 for every app,
+    /// including apps that notify later. The values it changed come back when switched off or when the island exits.
+    /// Windows' notifications themselves carry on to the Action Center and the island. Off by default.
+    pub hide_windows_banners: bool,
+    /// Mutes Windows' notification sounds while the island runs; the island's own `notification_sound` is separate. The
+    /// previous value comes back when switched off or when the island exits. Off by default.
+    pub mute_windows_sounds: bool,
     /// The Timer tab's current view (Timer, Stopwatch, Clock or Focus).
     pub timer_view: TimerView,
     /// Clipboard entries as one-line rows or as cards.
@@ -207,6 +214,8 @@ impl Default for Settings {
             idle_notch: IdleNotch::Empty,
             idle_widgets: Vec::new(),
             notification_sound: false,
+            hide_windows_banners: false,
+            mute_windows_sounds: false,
             timer_view: TimerView::Timer,
             clip_layout: ClipLayout::List,
             music_pause_others: false,
@@ -380,6 +389,15 @@ mod tests {
         assert!(!f.allows("Chrome") && f.allows("Spotify.exe"));
         assert!(!Settings::default().music_pause_others, "off until asked for: it pauses other programs");
         assert!(Settings::parse("music_filter = \"sometimes\"").is_err());
+    }
+
+    #[test]
+    fn windows_banner_and_sound_switches_are_off_by_default_and_round_trip() {
+        let off = Settings::default();
+        assert!(!off.hide_windows_banners && !off.mute_windows_sounds);
+        let s = Settings::parse("hide_windows_banners = true\nmute_windows_sounds = true\n").unwrap();
+        assert!(s.hide_windows_banners && s.mute_windows_sounds);
+        assert_eq!(Settings::parse(&s.to_toml()).unwrap(), s);
     }
 
     #[test]
