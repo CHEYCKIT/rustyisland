@@ -45,6 +45,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             None => st.last = Some(pct),
                             Some(prev) if prev != pct => {
                                 st.last = Some(pct);
+                                super::osd::hide_now();
                                 if !st.tx.send(Event::Brightness(pct as f32 / 100.0)) {
                                     alive = false;
                                 }

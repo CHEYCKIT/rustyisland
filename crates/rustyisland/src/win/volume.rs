@@ -96,7 +96,37 @@ pub fn set_mute(muted: bool) {
 enum Msg {
     Devices,
     Level { volume: f32, muted: bool },
+    StepUp,
+    StepDown,
+    ToggleMute,
     Wake,
+}
+
+fn send_msg(m: Msg) {
+    if let Some(lock) = WAKE_TX.get() {
+        if let Ok(guard) = lock.try_lock() {
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.send(m);
+            }
+        }
+    }
+}
+
+/// Steps the default speakers' volume up (unmuting first, matching Windows' volume keys).
+/// Passes a zero context GUID so `OnNotify` fires and shows the island's own mini volume OSD.
+pub fn step_up() {
+    send_msg(Msg::StepUp);
+}
+
+/// Steps the default speakers' volume down (unmuting first, matching Windows' volume keys).
+/// Passes a zero context GUID so `OnNotify` fires and shows the island's own mini volume OSD.
+pub fn step_down() {
+    send_msg(Msg::StepDown);
+}
+
+/// Toggles mute on the default speakers, firing the island's own mini volume OSD.
+pub fn toggle_mute() {
+    send_msg(Msg::ToggleMute);
 }
 
 #[implement(IMMNotificationClient)]
@@ -282,8 +312,40 @@ fn run(out: EventTx) {
                 let changed = last_level.is_none_or(|(pv, pm)| (volume - pv).abs() > 0.002 || muted != pm);
                 if changed {
                     last_level = Some((volume, muted));
+                    super::osd::hide_now();
                     if !out.send(Event::Volume { level: volume, muted, external: true }) {
                         break;
+                    }
+                }
+            }
+            Msg::StepUp => {
+                if let Some(a) = attached.as_ref() {
+                    let zero = GUID::zeroed();
+                    unsafe {
+                        if a.ep.GetMute().is_ok_and(|b| b.as_bool()) {
+                            let _ = a.ep.SetMute(false, &zero);
+                        }
+                        let _ = a.ep.VolumeStepUp(&zero);
+                    }
+                }
+            }
+            Msg::StepDown => {
+                if let Some(a) = attached.as_ref() {
+                    let zero = GUID::zeroed();
+                    unsafe {
+                        if a.ep.GetMute().is_ok_and(|b| b.as_bool()) {
+                            let _ = a.ep.SetMute(false, &zero);
+                        }
+                        let _ = a.ep.VolumeStepDown(&zero);
+                    }
+                }
+            }
+            Msg::ToggleMute => {
+                if let Some(a) = attached.as_ref() {
+                    let zero = GUID::zeroed();
+                    unsafe {
+                        let muted = a.ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                        let _ = a.ep.SetMute(!muted, &zero);
                     }
                 }
             }
