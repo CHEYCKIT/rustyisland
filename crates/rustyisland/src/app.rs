@@ -1853,6 +1853,30 @@ impl IslandView {
                     let was_fs = self.island.hidden_by_fullscreen();
                     self.island.fullscreen(cover == Cover::FullScreen);
                     self.island.maximized(cover == Cover::Maximized);
+                    if self.island.tucked() && !self.island.hidden_by_fullscreen() {
+                        self.last_region = now;
+                        win::window::wish_concealed(false);
+                        if let Some(h) = self.hwnd {
+                            let hwnd_val = h.0 as isize;
+                            if let Some((_, key)) = self.region_target(now) {
+                                self.region = key;
+                                cx.spawn(async move |_, _| {
+                                    let hwnd = HWND(hwnd_val as *mut _);
+                                    win::window::apply_concealed(hwnd);
+                                    win::window::set_shape(hwnd, key[0], key[1], key[2], key[3], key[4], key[5], key[6]);
+                                    win::window::force_topmost(hwnd);
+                                })
+                                .detach();
+                            } else {
+                                cx.spawn(async move |_, _| {
+                                    let hwnd = HWND(hwnd_val as *mut _);
+                                    win::window::apply_concealed(hwnd);
+                                    win::window::force_topmost(hwnd);
+                                })
+                                .detach();
+                            }
+                        }
+                    }
                     if self.island.hidden_by_fullscreen() {
                         self.mini_flash = 0.0;
                         self.osd_until = 0.0;
@@ -7908,7 +7932,8 @@ impl Render for IslandView {
             || self.timer_done_reveal(now)
             || (self.island.hidden_soft() && (mini_v > 0.005 || osd_v > 0.005));
         // Stay rendered until closing animation finishes so hiding retracts smoothly into the top edge.
-        let shown_now = self.island.visible() || p > 0.005 || peek_v > 0.005 || flash_shown;
+        let tucked_over_max = self.island.tucked() && !self.island.hidden_by_fullscreen();
+        let shown_now = self.island.visible() || tucked_over_max || p > 0.005 || peek_v > 0.005 || flash_shown;
         if !shown_now {
             if let Some(h) = self.hwnd {
                 if self.region[0] != -1 {
@@ -8006,18 +8031,33 @@ impl Render for IslandView {
             .overflow_hidden()
             .text_size(px(12.5 * k))
             .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
-                if this.island.mode() != Mode::Open {
-                    this.island.toggle_tucked();
-                    let to = if this.island.tucked() { 1.0 } else { 0.0 };
-                    this.tuck.retarget(
-                        this.now(),
-                        to,
-                        if to > 0.5 { Spring::CLOSE } else { Spring::OPEN },
-                    );
+                let now = this.now();
+                let covered = this.island.hidden_by_fullscreen() || this.island.hidden_by_maximized();
+                if this.island.mode() == Mode::Open {
+                    this.island.close();
+                    this.mini_flash = now + 0.85;
+                    this.mini.retarget(now, 1.0, Spring::OPEN);
                     cx.notify();
-                } else {
-                    this.context_menu(cx);
+                    return;
                 }
+                let was_tucked = this.island.tucked();
+                this.island.toggle_tucked();
+                let to = if this.island.tucked() { 1.0 } else { 0.0 };
+                this.tuck.retarget(
+                    now,
+                    to,
+                    if to > 0.5 { Spring::CLOSE } else { Spring::OPEN },
+                );
+                if was_tucked && covered {
+                    this.mini_flash = now + 0.85;
+                    this.mini.retarget(now, 1.0, Spring::OPEN);
+                    if let Some(h) = this.hwnd {
+                        win::window::wish_concealed(false);
+                        win::window::apply_concealed(h);
+                        win::window::force_topmost(h);
+                    }
+                }
+                cx.notify();
             }))
             .on_drag_move::<ExternalPaths>(cx.listener(|this, _, _, cx| {
                 let now = this.now();
