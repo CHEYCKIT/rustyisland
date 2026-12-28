@@ -222,7 +222,7 @@ pub fn hit_hover(l: &Layout, shape_screen: RectF, open: bool, hidden: bool, x: f
         return wake_zone(l).contains(x, y);
     }
     let bridge = x >= shape_screen.x && x < shape_screen.right() && y >= l.window.y && y <= shape_screen.y;
-    shape_screen.contains(x, y) || bridge || (!open && wake_zone(l).contains(x, y))
+    shape_screen.contains(x, y) || bridge || wake_zone(l).contains(x, y)
 }
 
 #[cfg(test)]
@@ -230,6 +230,27 @@ mod tests {
     use super::*;
 
     const MON: RectF = RectF::new(0.0, 0.0, 1920.0, 1080.0);
+
+    #[test]
+    fn hit_hover_has_no_dead_zone_at_wake_edges_when_opening() {
+        let l = layout(Style::Notch, 100, 8, MON);
+        let w = wake_zone(&l);
+        let closed_screen = RectF::new(
+            l.window.x + l.closed.x,
+            l.window.y + l.closed.y,
+            l.closed.w,
+            l.closed.h,
+        );
+        let y = w.y + 1.0;
+        for x in [w.x + 1.0, w.right() - 1.0] {
+            assert!(hit_hover(&l, closed_screen, false, true, x, y));
+            assert!(hit_hover(&l, closed_screen, true, false, x, y));
+        }
+        for x in [w.x - 1.0, w.right() + 1.0] {
+            assert!(!hit_hover(&l, closed_screen, false, true, x, y));
+            assert!(!hit_hover(&l, closed_screen, true, false, x, y));
+        }
+    }
 
     #[test]
     fn a_notch_is_given_to_the_glass_taller_than_it_is_so_the_window_cuts_its_top_square() {

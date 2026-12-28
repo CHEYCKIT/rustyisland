@@ -11,7 +11,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -51,6 +51,24 @@ use crate::win::{
 
 const ACCENT: u32 = 0xffa31a;
 const BADGE_FG: u32 = 0x1a1204;
+const RUSTY_EMBER: u32 = 0xff6a1a;
+const RUSTY_EMBER_DARK: u32 = 0xd9480f;
+
+static BRICOLAGE_FONT: &[u8] = include_bytes!("../fonts/BricolageGrotesque-Regular.otf");
+static RUSTY_FONT_READY: AtomicBool = AtomicBool::new(false);
+
+fn register_rusty_font(cx: &App) {
+    if RUSTY_FONT_READY.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    if cx
+        .text_system()
+        .add_fonts(vec![std::borrow::Cow::Borrowed(BRICOLAGE_FONT)])
+        .is_err()
+    {
+        RUSTY_FONT_READY.store(false, Ordering::Relaxed);
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OsdKind {
@@ -101,39 +119,39 @@ fn palette(dark: bool, rusty: bool) -> Pal {
     if rusty {
         return if dark {
             Pal {
-                text: 0xffe7c2,
-                dim: 0xc89a64,
-                chip: 0x2b1b0e,
-                card: 0xffa31a18,
-                hover: 0xffa31a24,
-                ctl: 0xffa31a30,
-                track: 0xffa31a33,
-                prog: 0xffa31af2,
-                search: 0xffa31a1c,
-                sep: 0xffa31a38,
-                chip_on_bg: 0xffa31ae6,
-                chip_on_text: 0x1a0e04,
-                chip_off_bg: 0xffa31a1a,
-                toggle_border: 0xffa31a75,
-                done: ACCENT,
+                text: 0xf2f0ec,
+                dim: 0x9d9ba2,
+                chip: 0x1c1c1f,
+                card: 0xffffff0b,
+                hover: 0xff6a1a1f,
+                ctl: 0xffffff14,
+                track: 0xffffff1c,
+                prog: 0xff6a1af2,
+                search: 0xffffff12,
+                sep: 0xffffff17,
+                chip_on_bg: 0xff6a1ae6,
+                chip_on_text: 0x050505,
+                chip_off_bg: 0xffffff0f,
+                toggle_border: 0xff6a1a88,
+                done: RUSTY_EMBER,
             }
         } else {
             Pal {
-                text: 0x3b1f08,
-                dim: 0x8a5422,
-                chip: 0xf4e3cb,
-                card: 0xc26a0a14,
-                hover: 0xc26a0a1f,
-                ctl: 0xc26a0a28,
-                track: 0xc26a0a2b,
-                prog: 0xd97706e6,
-                search: 0xc26a0a17,
-                sep: 0xc26a0a30,
-                chip_on_bg: 0xd97706eb,
-                chip_on_text: 0xfff8ed,
-                chip_off_bg: 0xc26a0a14,
-                toggle_border: 0xd9770668,
-                done: 0xd97706,
+                text: 0x141416,
+                dim: 0x6c6a72,
+                chip: 0xeae8e4,
+                card: 0x1414160d,
+                hover: 0xff6a1a18,
+                ctl: 0x14141612,
+                track: 0x14141622,
+                prog: 0xd9480ff2,
+                search: 0x14141610,
+                sep: 0x1414161a,
+                chip_on_bg: 0xd9480feb,
+                chip_on_text: 0xf2f0ec,
+                chip_off_bg: 0x1414160f,
+                toggle_border: 0xd9480f88,
+                done: RUSTY_EMBER_DARK,
             }
         };
     }
@@ -332,12 +350,13 @@ fn timing(s: &Settings) -> Timing {
 }
 
 /// The island's fill over `rf-glass` (or opaque for `Solid` / before glass starts).
-fn fill(b: Backdrop, dark: bool, glass_running: bool) -> Rgba {
+fn fill(b: Backdrop, dark: bool, glass_running: bool, rusty: bool) -> Rgba {
     if b == Backdrop::Solid || !glass_running {
-        return if dark {
-            rgba(0x0b0b0eff)
-        } else {
-            rgba(0xf5f5f8ff)
+        return match (dark, rusty) {
+            (true, true) => rgba(0x08080aff),
+            (false, true) => rgba(0xf2f0ecff),
+            (true, false) => rgba(0x0b0b0eff),
+            (false, false) => rgba(0xf5f5f8ff),
         };
     }
     match (b, dark) {
@@ -909,11 +928,10 @@ impl IslandView {
             &["Cascadia Mono", "JetBrains Mono", "Consolas", "Courier New"],
             ui_font.as_ref(),
         );
-        let rusty_font = pick_font(
-            &installed,
-            &["Bahnschrift", "Cascadia Code", "Consolas"],
-            ui_font.as_ref(),
-        );
+        if settings.rusty_theme {
+            register_rusty_font(cx);
+        }
+        let rusty_font: SharedString = "Bricolage Grotesque".into();
         let sysinfo = win::sysinfo::read_now();
         let lock_keys = win::lockkeys::read_now();
         let catalog = load_catalog();
@@ -2052,6 +2070,18 @@ impl IslandView {
         }
     }
 
+    fn accent(&self) -> u32 {
+        if self.settings.rusty_theme {
+            if self.dark { RUSTY_EMBER } else { RUSTY_EMBER_DARK }
+        } else {
+            ACCENT
+        }
+    }
+
+    fn badge_fg(&self) -> u32 {
+        if self.settings.rusty_theme { 0x050505 } else { BADGE_FG }
+    }
+
     fn live(&self, now: f64, strip: bool) -> Layout {
         let mut l = self.layout;
         if strip && self.island.hidden() {
@@ -2218,6 +2248,9 @@ impl IslandView {
             );
         }
         if self.settings.rusty_theme != before.rusty_theme {
+            if self.settings.rusty_theme {
+                register_rusty_font(cx);
+            }
             self.pal = palette(self.dark, self.settings.rusty_theme);
         }
         if self.settings.backdrop != before.backdrop {
@@ -3250,14 +3283,15 @@ impl IslandView {
             })
             .when(self.island.tab() == Tab::Settings, |d| {
                 let rusty_on = self.settings.rusty_theme;
+                let accent = self.accent();
                 let bg = if rusty_on {
-                    (ACCENT << 8) | 0x38
+                    (accent << 8) | 0x38
                 } else {
                     self.pal.chip_off_bg
                 };
-                let fg = if rusty_on { ACCENT } else { self.pal.dim };
+                let fg = if rusty_on { accent } else { self.pal.dim };
                 let border = if rusty_on {
-                    (ACCENT << 8) | 0xa8
+                    (accent << 8) | 0xa8
                 } else {
                     0x00000000
                 };
@@ -3276,7 +3310,7 @@ impl IslandView {
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgba((ACCENT << 8) | 0x48)))
+                        .hover(move |s| s.bg(rgba((accent << 8) | 0x48)))
                         .child(Self::icon("icons/wand-sparkles.svg", 14.0 * k, fg))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.edit(window, cx, |s| s.rusty_theme = !s.rusty_theme);
@@ -3422,7 +3456,11 @@ impl IslandView {
         } else {
             pos
         };
-        let seek_fill_col = row.accent.map(|c| (c << 8) | 0xf2).unwrap_or(prog_col);
+        let seek_fill_col = if self.settings.rusty_theme {
+            (self.accent() << 8) | 0xf2
+        } else {
+            row.accent.map(|c| (c << 8) | 0xf2).unwrap_or(prog_col)
+        };
         let app = row.app.clone();
         let activate_app = app.clone();
         let cover = self.pic(&row.cover);
@@ -3657,7 +3695,7 @@ impl IslandView {
                                         16.5,
                                         true,
                                         text_col,
-                                        &self.display_font,
+                                        &self.active_font(),
                                         false,
                                         open_music,
                                         false,
@@ -3671,7 +3709,7 @@ impl IslandView {
                                     .top(px(text_y))
                                     .opacity(text_alpha)
                                     .truncate()
-                                    .font_family(self.ui_font.clone())
+                                    .font_family(self.active_font())
                                     .text_size(px(13.0 * k))
                                     .text_color(rgba(dim_col))
                                     .child(artist_str),
@@ -3988,8 +4026,8 @@ impl IslandView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(rgb(0xf2a20c))
-                    .text_color(rgb(BADGE_FG))
+                    .bg(rgb(if self.settings.rusty_theme { self.accent() } else { 0xf2a20c }))
+                    .text_color(rgb(self.badge_fg()))
                     .text_size(px(15.0 * k))
                     .child(initial)
                     .into_any_element(),
@@ -4006,7 +4044,7 @@ impl IslandView {
                         12.5,
                         true,
                         p.text,
-                        &self.ui_font,
+                        &self.active_font(),
                         false,
                         !compact,
                         true,
@@ -4249,7 +4287,7 @@ impl IslandView {
                             .child(Self::icon(
                                 if pinned { "icons/pin.svg" } else { "icons/pin-off.svg" },
                                 10.0 * k,
-                                if pinned { ACCENT } else { p.dim },
+                                if pinned { self.accent() } else { p.dim },
                             ))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.history.toggle_pin(id);
@@ -4503,7 +4541,7 @@ impl IslandView {
                                     "icons/pin-off.svg"
                                 },
                                 12.0 * k,
-                                if pinned { ACCENT } else { p.dim },
+                                if pinned { self.accent() } else { p.dim },
                             ))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.history.toggle_pin(id);
@@ -5178,13 +5216,13 @@ impl IslandView {
                                 .justify_center()
                                 .font_family(self.mono_font.clone())
                                 .text_size(px(10.5 * k))
-                                .when(is_sel && is_today, |d| d.bg(rgb(ACCENT)).text_color(rgb(BADGE_FG)))
+                                .when(is_sel && is_today, |d| d.bg(rgb(self.accent())).text_color(rgb(self.badge_fg())))
                                 .when(is_sel && !is_today, |d| d.bg(rgba(p.chip_on_bg)).text_color(rgb(p.chip_on_text)))
-                                .when(!is_sel && is_today, |d| d.border_1().border_color(rgb(ACCENT)).text_color(rgb(ACCENT)))
+                                .when(!is_sel && is_today, |d| d.border_1().border_color(rgb(self.accent())).text_color(rgb(self.accent())))
                                 .when(!is_sel && !is_today, |d| d.text_color(rgb(p.text)))
                                 .child(day.day.to_string())
                                 .when(has_evt, |d| {
-                                    d.child(div().absolute().bottom(px(0.0)).size(px(3.0 * k)).rounded_full().bg(rgb(ACCENT)))
+                                    d.child(div().absolute().bottom(px(0.0)).size(px(3.0 * k)).rounded_full().bg(rgb(self.accent())))
                                 }),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -5283,7 +5321,7 @@ impl IslandView {
                 .when(wide, |d| d.child(div().text_size(px(10.5 * k)).text_color(rgb(p.dim)).child(what)));
             let amount = div()
                 .flex_none()
-                .font_family(self.display_font.clone())
+                .font_family(self.active_font())
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_size(px(if wide { 18.0 } else { 12.5 } * k))
                 .text_color(rgb(if percent <= 15 && !charging { level } else { p.text }))
@@ -5339,7 +5377,7 @@ impl IslandView {
                 div()
                     .id("cal-today-title")
                     .cursor_pointer()
-                    .font_family(self.display_font.clone())
+                    .font_family(self.active_font())
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(13.5 * k))
                     .text_color(rgb(p.text))
@@ -5442,15 +5480,15 @@ impl IslandView {
                 .text_size(px(11.5 * k))
                 .font_weight(FontWeight::SEMIBOLD)
                 .when(is_sel && is_today, |d| {
-                    d.bg(rgb(ACCENT)).text_color(rgb(BADGE_FG))
+                    d.bg(rgb(self.accent())).text_color(rgb(self.badge_fg()))
                 })
                 .when(is_sel && !is_today, |d| {
                     d.bg(rgba(p.chip_on_bg)).text_color(rgb(p.chip_on_text))
                 })
                 .when(!is_sel && is_today, |d| {
                     d.border_1()
-                        .border_color(rgb(ACCENT))
-                        .text_color(rgb(ACCENT))
+                        .border_color(rgb(self.accent()))
+                        .text_color(rgb(self.accent()))
                 })
                 .when(!is_sel && !is_today, |d| d.text_color(rgb(p.text)))
                 .child(day.day.to_string());
@@ -5478,7 +5516,7 @@ impl IslandView {
                         div()
                             .size(px(3.5 * k))
                             .rounded_full()
-                            .bg(rgb(ACCENT))
+                            .bg(rgb(self.accent()))
                             .opacity(if has_evt { 1.0 } else { 0.0 }),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -5721,8 +5759,8 @@ impl IslandView {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .bg(if running { rgba(p.card) } else { rgba((ACCENT << 8) | 0xff) })
-                    .child(Self::transport_glyph(if running { 2 } else { 1 }, 17.0 * k, if running { p.text } else { BADGE_FG }))
+                    .bg(if running { rgba(p.card) } else { rgba((self.accent() << 8) | 0xff) })
+                    .child(Self::transport_glyph(if running { 2 } else { 1 }, 17.0 * k, if running { p.text } else { self.badge_fg() }))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let now = this.now();
                         this.stopwatch.toggle(now);
@@ -5787,9 +5825,10 @@ impl IslandView {
         let k = self.layout.scale;
         let p = self.pal;
         let drag_over = now < self.drag_hover_until;
-        let border_col = if drag_over { (ACCENT << 8) | 0xd9 } else { p.sep };
+        let accent = self.accent();
+        let border_col = if drag_over { (accent << 8) | 0xd9 } else { p.sep };
         let drop_bg = if drag_over {
-            (ACCENT << 8) | 0x22
+            (accent << 8) | 0x22
         } else {
             p.card
         };
@@ -5813,11 +5852,11 @@ impl IslandView {
                     div()
                         .size(px(38.0 * k))
                         .rounded_full()
-                        .bg(rgba(if drag_over { (ACCENT << 8) | 0x33 } else { p.chip_off_bg }))
+                        .bg(rgba(if drag_over { (accent << 8) | 0x33 } else { p.chip_off_bg }))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(Self::icon("icons/inbox.svg", 18.0 * k, if drag_over { ACCENT } else { p.text })),
+                        .child(Self::icon("icons/inbox.svg", 18.0 * k, if drag_over { accent } else { p.text })),
                 )
                 .child(
                     div()
@@ -5901,8 +5940,8 @@ impl IslandView {
                             .h(px(22.0 * k))
                             .px(px(8.0 * k))
                             .rounded_full()
-                            .bg(rgba((ACCENT << 8) | 0x2a))
-                            .hover(|s| s.bg(rgba((ACCENT << 8) | 0x44)))
+                            .bg(rgba((accent << 8) | 0x2a))
+                            .hover(move |s| s.bg(rgba((accent << 8) | 0x44)))
                             .cursor_pointer()
                             .flex()
                             .flex_row()
@@ -5910,8 +5949,8 @@ impl IslandView {
                             .gap(px(4.0 * k))
                             .text_size(px(10.5 * k))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(ACCENT))
-                            .child(Self::icon("icons/upload.svg", 11.0 * k, ACCENT))
+                            .text_color(rgb(accent))
+                            .child(Self::icon("icons/upload.svg", 11.0 * k, accent))
                             .child(self.tr("Drag all"))
                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                 win::shelf::start_drag(drag_paths.clone());
@@ -6077,12 +6116,12 @@ impl IslandView {
             .border_1()
             .border_dashed()
             .border_color(rgba(border_col))
-            .bg(rgba(if drag_over { (ACCENT << 8) | 0x20 } else { 0x00000000 }))
+            .bg(rgba(if drag_over { (accent << 8) | 0x20 } else { 0x00000000 }))
             .flex()
             .items_center()
             .justify_center()
             .text_size(px(10.0 * k))
-            .text_color(rgb(if drag_over { ACCENT } else { p.dim }))
+            .text_color(rgb(if drag_over { accent } else { p.dim }))
             .child(self.tr("Drop more files"));
 
         div()
@@ -6147,7 +6186,7 @@ impl IslandView {
                             .font_weight(FontWeight::BOLD)
                             .text_size(px(32.0 * k))
                             .text_color(rgb(if phase == TimerPhase::Finished {
-                                ACCENT
+                                self.accent()
                             } else {
                                 p.text
                             }))
@@ -6157,7 +6196,7 @@ impl IslandView {
                         div()
                             .text_size(px(11.0 * k))
                             .text_color(rgb(if phase == TimerPhase::Finished {
-                                ACCENT
+                                self.accent()
                             } else {
                                 p.dim
                             }))
@@ -6182,12 +6221,12 @@ impl IslandView {
                             .bg(if running {
                                 rgba(p.card)
                             } else {
-                                rgba((ACCENT << 8) | 0xff)
+                                rgba((self.accent() << 8) | 0xff)
                             })
                             .child(Self::transport_glyph(
                                 if running { 2 } else { 1 },
                                 17.0 * k,
-                                if running { p.text } else { BADGE_FG },
+                                if running { p.text } else { self.badge_fg() },
                             ))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let now = this.now();
@@ -6229,7 +6268,7 @@ impl IslandView {
                     .h_full()
                     .w(relative(prog))
                     .rounded_full()
-                    .bg(rgb(ACCENT)),
+                    .bg(rgb(self.accent())),
             );
 
         let mut chips = div()
@@ -6341,8 +6380,8 @@ impl IslandView {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .bg(if running { rgba(p.card) } else { rgba((ACCENT << 8) | 0xff) })
-                    .child(Self::transport_glyph(if running { 2 } else { 1 }, 17.0 * k, if running { p.text } else { BADGE_FG }))
+                    .bg(if running { rgba(p.card) } else { rgba((self.accent() << 8) | 0xff) })
+                    .child(Self::transport_glyph(if running { 2 } else { 1 }, 17.0 * k, if running { p.text } else { self.badge_fg() }))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let now = this.now();
                         this.focus_timer.toggle(now);
@@ -6398,7 +6437,7 @@ impl IslandView {
             .rounded_full()
             .bg(rgba(p.track))
             .overflow_hidden()
-            .child(div().h_full().w(relative(self.focus_timer.progress(now))).rounded_full().bg(rgb(ACCENT)));
+            .child(div().h_full().w(relative(self.focus_timer.progress(now))).rounded_full().bg(rgb(self.accent())));
 
         // Lengths are only offered between sessions; the empty row keeps the layout still while one runs.
         let mut chips = div().flex().flex_row().items_center().justify_between().gap(px(4.0 * k)).min_h(px(19.0 * k));
@@ -6519,7 +6558,7 @@ impl IslandView {
                 div()
                     .text_size(px(11.5 * k))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(if on { ACCENT } else { p.dim }))
+                    .text_color(rgb(if on { self.accent() } else { p.dim }))
                     .child(if on { self.tr("On") } else { self.tr("Off") }),
             )
     }
@@ -6542,7 +6581,7 @@ impl IslandView {
                     .flex_row()
                     .items_center()
                     .gap(px(6.0 * k))
-                    .child(Self::icon(IconName::Timer.path(), 13.5 * k, ACCENT))
+                    .child(Self::icon(IconName::Timer.path(), 13.5 * k, self.accent()))
                     .child(
                         div()
                             .text_size(px(11.5 * k))
@@ -6554,7 +6593,7 @@ impl IslandView {
             .child(
                 div()
                     .text_size(px(10.5 * k))
-                    .text_color(rgb(ACCENT))
+                    .text_color(rgb(self.accent()))
                     .child(self.tr("Dismiss")),
             )
             .on_click(cx.listener(|this, _, window, cx| {
@@ -6593,7 +6632,7 @@ impl IslandView {
                     .flex_row()
                     .items_center()
                     .gap(px(6.0 * k))
-                    .child(Self::icon(IconName::Timer.path(), 13.0 * k, ACCENT))
+                    .child(Self::icon(IconName::Timer.path(), 13.0 * k, self.accent()))
                     .child(
                         div()
                             .font_family(self.mono_font.clone())
@@ -6615,7 +6654,7 @@ impl IslandView {
                             .h_full()
                             .w(relative(prog))
                             .rounded_full()
-                            .bg(rgb(ACCENT)),
+                            .bg(rgb(self.accent())),
                     ),
             )
     }
@@ -6642,14 +6681,14 @@ impl IslandView {
             .flex_row()
             .items_center()
             .gap(px(6.0 * k))
-            .child(Self::icon(IconName::Calendar.path(), 12.5 * k, ACCENT))
+            .child(Self::icon(IconName::Calendar.path(), 12.5 * k, self.accent()))
             .child(self.scroll_text(
                 "cal-mini-title".into(),
                 ev.summary.clone().into(),
                 11.5,
                 false,
                 self.pal.text,
-                &self.ui_font,
+                &self.active_font(),
                 true,
                 animate,
                 true,
@@ -6661,7 +6700,7 @@ impl IslandView {
                     .flex_none()
                     .font_family(self.mono_font.clone())
                     .text_size(px(10.5 * k))
-                    .text_color(rgb(ACCENT))
+                    .text_color(rgb(self.accent()))
                     .child(badge),
             )
     }
@@ -6764,7 +6803,7 @@ impl IslandView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .font_family(self.ui_font.clone())
+                    .font_family(self.active_font())
                     .font_weight(FontWeight::MEDIUM)
                     .text_size(px(11.5 * k))
                     .text_color(rgb(p.text))
@@ -6796,7 +6835,11 @@ impl IslandView {
             .into();
         let thumb = row.and_then(|r| self.pic(&r.cover).or_else(|| self.pic(&r.icon)));
         let playing = row.is_some_and(|r| r.playing);
-        let eq_col = row.and_then(|r| r.accent).unwrap_or(p.dim);
+        let eq_col = if self.settings.rusty_theme {
+            self.accent()
+        } else {
+            row.and_then(|r| r.accent).unwrap_or(p.dim)
+        };
         let freqs = [6.8_f64, 9.4, 7.6, 11.2];
         let phases = [0.0_f64, 1.4, 2.7, 0.9];
         let mut eq = div()
@@ -6847,7 +6890,7 @@ impl IslandView {
                 11.5,
                 false,
                 p.text,
-                &self.ui_font,
+                &self.active_font(),
                 true,
                 animate,
                 true,
@@ -6989,7 +7032,7 @@ impl Render for IslandView {
             && self.island.tab() == Tab::Music
             && blur_v > 0.45
             && self.current_row().is_some_and(|r| r.blur.is_some());
-        let base_bg = fill(self.settings.backdrop, self.dark, self.glass.running());
+        let base_bg = fill(self.settings.backdrop, self.dark, self.glass.running(), self.settings.rusty_theme);
         let mut shape = div()
             .id("island")
             .absolute()
@@ -7095,7 +7138,7 @@ impl Render for IslandView {
                     .items_center()
                     .justify_center()
                     .when(dot, |d| {
-                        d.child(div().size(px(3.0 * k)).rounded_full().bg(rgb(ACCENT)))
+                        d.child(div().size(px(3.0 * k)).rounded_full().bg(rgb(self.accent())))
                     }),
             );
         } else if mini_v > 0.5 && (!self.island.hidden() || self.island.hidden_soft()) {
