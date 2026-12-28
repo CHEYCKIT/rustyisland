@@ -97,6 +97,40 @@ pub fn pick<'a>(sessions: &'a [Session], filter: &AppFilter) -> Option<&'a Sessi
     allowed().filter(|s| s.playing).max_by(newest).or_else(|| allowed().max_by(newest))
 }
 
+/// Allowed sessions sorted deterministically by player id (case-insensitive) so cycling never jumps on play/pause.
+pub fn allowed_sessions<'a>(sessions: &'a [Session], filter: &AppFilter) -> Vec<&'a Session> {
+    let mut out: Vec<&Session> = sessions.iter().filter(|s| filter.allows(&s.app)).collect();
+    out.sort_by(|a, b| a.app.to_lowercase().cmp(&b.app.to_lowercase()).then_with(|| a.app.cmp(&b.app)));
+    out
+}
+
+/// Returns the user's `preferred` allowed session if it is still present, else falls back to [`pick`].
+pub fn pick_with_preferred<'a>(
+    sessions: &'a [Session],
+    filter: &AppFilter,
+    preferred: Option<&str>,
+) -> Option<&'a Session> {
+    if let Some(pref) = preferred {
+        if let Some(found) = sessions.iter().find(|s| s.app == pref && filter.allows(&s.app)) {
+            return Some(found);
+        }
+    }
+    pick(sessions, filter)
+}
+
+/// Returns the next allowed session's app id after `current` (wrapping around), or `None` if fewer than 2 are allowed.
+pub fn cycle_next(sessions: &[Session], filter: &AppFilter, current: Option<&str>) -> Option<String> {
+    let list = allowed_sessions(sessions, filter);
+    if list.len() < 2 {
+        return None;
+    }
+    let idx = current
+        .and_then(|cur| list.iter().position(|s| s.app == cur))
+        .map(|i| (i + 1) % list.len())
+        .unwrap_or(0);
+    Some(list[idx].app.clone())
+}
+
 /// "Pause the others when one starts" (the island's answer to a video starting while music plays).
 ///
 /// Call [`AutoPause::update`] with every reading of the sessions. It reports the players to pause. It looks at who has just BEGUN
@@ -684,5 +718,55 @@ mod tests {
         assert!(matches_gsmtc(pot, &["PotPlayer".to_string()]));
         assert!(matches_gsmtc(pot, &["PotPlayerMini64.exe".to_string()]));
         assert!(!matches_gsmtc(pot, &["mpv.exe".to_string()]));
+    }
+
+    #[test]
+    fn cycle_next_and_pick_with_preferred_behave_deterministically() {
+        let f = AppFilter::default();
+        let one = vec![Session {
+            app: "Spotify.exe".into(),
+            title: "Song".into(),
+            artist: "Artist".into(),
+            playing: true,
+            since: 1.0,
+        }];
+        assert_eq!(cycle_next(&[], &f, None), None);
+        assert_eq!(cycle_next(&one, &f, Some("Spotify.exe")), None);
+
+        let multi = vec![
+            Session {
+                app: "Spotify.exe".into(),
+                title: "Track".into(),
+                artist: "Band".into(),
+                playing: true,
+                since: 2.0,
+            },
+            Session {
+                app: "Chrome".into(),
+                title: "Video".into(),
+                artist: "YouTube".into(),
+                playing: false,
+                since: 1.0,
+            },
+            Session {
+                app: "vlc.exe".into(),
+                title: "Movie".into(),
+                artist: "VLC".into(),
+                playing: false,
+                since: 0.5,
+            },
+        ];
+        // Sorted case-insensitively: Chrome, Spotify.exe, vlc.exe
+        assert_eq!(cycle_next(&multi, &f, Some("Chrome")).as_deref(), Some("Spotify.exe"));
+        assert_eq!(cycle_next(&multi, &f, Some("Spotify.exe")).as_deref(), Some("vlc.exe"));
+        assert_eq!(cycle_next(&multi, &f, Some("vlc.exe")).as_deref(), Some("Chrome"));
+
+        // Preferred session stays selected even when another session is playing
+        let picked = pick_with_preferred(&multi, &f, Some("Chrome")).unwrap();
+        assert_eq!(picked.app, "Chrome");
+
+        // Falls back to pick() when preferred session disappears
+        let fallback = pick_with_preferred(&multi, &f, Some("Missing.exe")).unwrap();
+        assert_eq!(fallback.app, "Spotify.exe");
     }
 }

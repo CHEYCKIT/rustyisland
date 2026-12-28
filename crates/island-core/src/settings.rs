@@ -244,6 +244,8 @@ pub struct Settings {
     pub reduce_motion: bool,
     /// RustyIsland's own warm amber typography and text palette (magic wand button in Settings).
     pub rusty_theme: bool,
+    /// Main tabs hidden from the tab bar by key (`music`, `calendar`, `timer`, `notifications`, `clipboard`, `shelf`, `devices`).
+    pub hidden_tabs: Vec<String>,
 }
 
 impl Default for Settings {
@@ -282,6 +284,7 @@ impl Default for Settings {
             close_with_rustyfiles: false,
             reduce_motion: false,
             rusty_theme: false,
+            hidden_tabs: Vec::new(),
         }
     }
 }
@@ -309,6 +312,19 @@ impl Settings {
         if self.idle_widgets.is_empty() && self.idle_notch != IdleNotch::Empty {
             self.idle_widgets = vec![self.idle_notch];
         }
+        let mut kept = Vec::new();
+        for k in &self.hidden_tabs {
+            let norm = k.trim().to_lowercase();
+            if Self::ALL_MAIN_TABS.iter().any(|&t| Self::tab_key(t) == Some(norm.as_str()))
+                && !kept.contains(&norm)
+            {
+                kept.push(norm);
+            }
+        }
+        if kept.len() >= Self::ALL_MAIN_TABS.len() {
+            kept.clear();
+        }
+        self.hidden_tabs = kept;
         self
     }
 
@@ -339,10 +355,57 @@ impl Settings {
         AppFilter::new(self.music_filter, self.music_apps.clone())
     }
 
-    /// The main tabs, always shown in order.
-    pub fn tabs(&self) -> Vec<crate::state::Tab> {
+    /// All hideable main tabs in display order (`Settings` is always shown).
+    pub const ALL_MAIN_TABS: [crate::state::Tab; 7] = {
         use crate::state::Tab;
-        vec![Tab::Music, Tab::Calendar, Tab::Timer, Tab::Notifications, Tab::Clipboard, Tab::Shelf, Tab::Devices]
+        [Tab::Music, Tab::Calendar, Tab::Timer, Tab::Notifications, Tab::Clipboard, Tab::Shelf, Tab::Devices]
+    };
+
+    /// Stable config key for a main tab (`None` for `Tab::Settings`, which cannot be hidden).
+    pub fn tab_key(tab: crate::state::Tab) -> Option<&'static str> {
+        use crate::state::Tab;
+        match tab {
+            Tab::Music => Some("music"),
+            Tab::Calendar => Some("calendar"),
+            Tab::Timer => Some("timer"),
+            Tab::Notifications => Some("notifications"),
+            Tab::Clipboard => Some("clipboard"),
+            Tab::Shelf => Some("shelf"),
+            Tab::Devices => Some("devices"),
+            Tab::Settings => None,
+        }
+    }
+
+    /// Whether `tab` is currently shown in the tab bar (`Tab::Settings` is always shown).
+    pub fn tab_shown(&self, tab: crate::state::Tab) -> bool {
+        match Self::tab_key(tab) {
+            Some(key) => !self.hidden_tabs.iter().any(|h| h == key),
+            None => true,
+        }
+    }
+
+    /// Toggles visibility of a main tab (#49). Never hides `Settings` or the last visible main tab.
+    pub fn toggle_tab(&mut self, tab: crate::state::Tab) {
+        let Some(key) = Self::tab_key(tab) else { return };
+        if let Some(i) = self.hidden_tabs.iter().position(|h| h == key) {
+            self.hidden_tabs.remove(i);
+        } else if self.tabs().len() > 1 {
+            self.hidden_tabs.push(key.to_string());
+        }
+    }
+
+    /// The main tabs currently shown, always in order.
+    pub fn tabs(&self) -> Vec<crate::state::Tab> {
+        let shown: Vec<crate::state::Tab> = Self::ALL_MAIN_TABS
+            .iter()
+            .copied()
+            .filter(|&t| self.tab_shown(t))
+            .collect();
+        if shown.is_empty() {
+            vec![crate::state::Tab::Music]
+        } else {
+            shown
+        }
     }
 }
 
@@ -493,5 +556,33 @@ mod tests {
         assert_eq!(Monitor::Specific(1).next(3), Monitor::Specific(2));
         assert_eq!(Monitor::Specific(2).next(3), Monitor::Specific(3));
         assert_eq!(Monitor::Specific(3).next(3), Monitor::Primary);
+    }
+
+    #[test]
+    fn hidden_tabs_toggle_and_round_trip() {
+        use crate::state::Tab;
+        let mut s = Settings::default();
+        assert_eq!(s.tabs().len(), Settings::ALL_MAIN_TABS.len());
+
+        s.toggle_tab(Tab::Settings);
+        assert!(s.tab_shown(Tab::Settings));
+
+        s.toggle_tab(Tab::Clipboard);
+        s.toggle_tab(Tab::Shelf);
+        assert!(!s.tab_shown(Tab::Clipboard));
+        assert!(!s.tab_shown(Tab::Shelf));
+        assert_eq!(s.tabs().len(), Settings::ALL_MAIN_TABS.len() - 2);
+
+        let parsed = Settings::parse(&s.to_toml()).unwrap();
+        assert_eq!(parsed.hidden_tabs, s.hidden_tabs);
+        assert_eq!(parsed.tabs(), s.tabs());
+
+        // Cannot hide the last remaining main tab
+        for tab in Settings::ALL_MAIN_TABS {
+            if s.tab_shown(tab) {
+                s.toggle_tab(tab);
+            }
+        }
+        assert_eq!(s.tabs().len(), 1);
     }
 }

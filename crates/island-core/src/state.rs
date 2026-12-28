@@ -19,6 +19,53 @@ pub enum Tab {
     Settings,
 }
 
+/// Wheel travel (in px; one standard 3-line mouse notch counts as this much) that steps by one tab.
+pub const TAB_WHEEL_STEP: f32 = 120.0;
+
+/// Accumulates scroll wheel travel (`dy > 0` up -> left / previous, `dy < 0` down -> right / next) and steps
+/// by at most one tab per call once [`TAB_WHEEL_STEP`] is reached, so high-resolution wheels and touchpads feel crisp (#50).
+pub fn wheel_step_tab(acc: &mut f32, tabs: &[Tab], current: Tab, dy: f32) -> Option<Tab> {
+    if !dy.is_finite() || dy == 0.0 {
+        return None;
+    }
+    if (*acc > 0.0 && dy < 0.0) || (*acc < 0.0 && dy > 0.0) {
+        *acc = 0.0;
+    }
+    *acc += dy;
+    if *acc >= TAB_WHEEL_STEP {
+        *acc = (*acc - TAB_WHEEL_STEP).min(TAB_WHEEL_STEP - 0.01);
+        return step_tab(tabs, current, false);
+    }
+    if *acc <= -TAB_WHEEL_STEP {
+        *acc = (*acc + TAB_WHEEL_STEP).max(-(TAB_WHEEL_STEP - 0.01));
+        return step_tab(tabs, current, true);
+    }
+    None
+}
+
+/// Steps left (`right = false`) or right (`right = true`) across the main tabs, excluding `Tab::Settings` (#50).
+pub fn step_tab(tabs: &[Tab], current: Tab, right: bool) -> Option<Tab> {
+    let main: Vec<Tab> = tabs.iter().copied().filter(|&t| t != Tab::Settings).collect();
+    if main.is_empty() {
+        return None;
+    }
+    if let Some(i) = main.iter().position(|&t| t == current) {
+        if main.len() < 2 {
+            return None;
+        }
+        let next = if right {
+            (i + 1) % main.len()
+        } else {
+            (i + main.len() - 1) % main.len()
+        };
+        Some(main[next])
+    } else if current == Tab::Settings {
+        Some(if right { main[0] } else { main[main.len() - 1] })
+    } else {
+        None
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Closed,
@@ -886,5 +933,41 @@ mod tests {
         i.pointer(12.0, true);
         i.tick(13.0);
         assert_eq!(i.mode(), Mode::Open);
+    }
+
+    #[test]
+    fn step_tab_scrolls_left_and_right_excluding_settings() {
+        let tabs = [Tab::Music, Tab::Calendar, Tab::Timer, Tab::Settings];
+        assert_eq!(step_tab(&tabs, Tab::Music, true), Some(Tab::Calendar));
+        assert_eq!(step_tab(&tabs, Tab::Timer, true), Some(Tab::Music));
+        assert_eq!(step_tab(&tabs, Tab::Music, false), Some(Tab::Timer));
+        assert_eq!(step_tab(&tabs, Tab::Calendar, false), Some(Tab::Music));
+        assert_eq!(step_tab(&tabs, Tab::Settings, true), Some(Tab::Music));
+        assert_eq!(step_tab(&tabs, Tab::Settings, false), Some(Tab::Timer));
+        assert_eq!(step_tab(&[Tab::Music], Tab::Music, true), None);
+        assert_eq!(step_tab(&[], Tab::Music, true), None);
+    }
+
+    #[test]
+    fn wheel_step_tab_accumulates_fine_ticks_and_resets_on_reverse() {
+        let tabs = [Tab::Music, Tab::Calendar, Tab::Timer, Tab::Notifications, Tab::Settings];
+        let mut acc = 0.0;
+        let mut current = Tab::Music;
+        // 20 fine -6px ticks total -120px = exactly one tab step (scroll down -> right)
+        for _ in 0..20 {
+            if let Some(next) = wheel_step_tab(&mut acc, &tabs, current, -6.0) {
+                current = next;
+            }
+        }
+        assert_eq!(current, Tab::Calendar);
+
+        // Partial upward scroll reverses accumulator instead of advancing downward
+        assert_eq!(wheel_step_tab(&mut acc, &tabs, current, -80.0), None);
+        assert_eq!(wheel_step_tab(&mut acc, &tabs, current, 60.0), None);
+        assert_eq!(wheel_step_tab(&mut acc, &tabs, current, 60.0), Some(Tab::Music));
+
+        // Large single burst still steps at most once
+        assert_eq!(wheel_step_tab(&mut acc, &tabs, Tab::Music, -500.0), Some(Tab::Calendar));
+        assert!(acc > -TAB_WHEEL_STEP);
     }
 }

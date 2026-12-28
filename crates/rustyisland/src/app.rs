@@ -794,6 +794,9 @@ struct IslandView {
     media_cmd: Sender<Cmd>,
     toast_cmd: Sender<win::toasts::ToastCmd>,
     rows: Vec<Row>,
+    selected_media: Option<String>,
+    tab_wheel_acc: f32,
+    tab_wheel_at: f64,
     autopause: AutoPause,
     filter: AppFilter,
     toast_access: Option<bool>,
@@ -1115,6 +1118,9 @@ impl IslandView {
             media_cmd,
             toast_cmd,
             rows: Vec::new(),
+            selected_media: None,
+            tab_wheel_acc: 0.0,
+            tab_wheel_at: 0.0,
             autopause: AutoPause::new(),
             filter: settings.music_app_filter(),
             toast_access: None,
@@ -1790,6 +1796,11 @@ impl IslandView {
                         }
                         self.last_sig = sig;
                     }
+                    if let Some(ref sel) = self.selected_media {
+                        if !self.rows.iter().any(|r| &r.app == sel && self.filter.allows(&r.app)) {
+                            self.selected_media = None;
+                        }
+                    }
                     let play_to = if self.current_row().is_some_and(|r| r.playing) { 1.0 } else { 0.0 };
                     if self.play_anim.target() != play_to {
                         self.play_anim.retarget(now, play_to, Spring::new(26.0, 0.82));
@@ -2005,8 +2016,22 @@ impl IslandView {
 
     fn current_row(&self) -> Option<&Row> {
         let sessions = self.sessions();
-        let app = media::pick(&sessions, &self.filter)?.app.clone();
+        let app = media::pick_with_preferred(&sessions, &self.filter, self.selected_media.as_deref())?
+            .app
+            .clone();
         self.rows.iter().find(|r| r.app == app)
+    }
+
+    fn cycle_media(&mut self, cx: &mut Context<Self>) {
+        let sessions = self.sessions();
+        let current = self.current_row().map(|r| r.app.as_str());
+        if let Some(next) = media::cycle_next(&sessions, &self.filter, current) {
+            self.selected_media = Some(next);
+            self.drag_seek = None;
+            self.play_override = None;
+            self.wash_img.borrow_mut().take();
+            cx.notify();
+        }
     }
 
     fn upcoming_event(&self) -> Option<calendar::UpcomingEvent> {
@@ -3329,6 +3354,8 @@ impl IslandView {
 
         let hwnd = self.hwnd;
         let view_scale = self.scale;
+        let multi_media = self.island.tab() == Tab::Music
+            && media::allowed_sessions(&self.sessions(), &self.filter).len() > 1;
         div()
             .w_full()
             .flex_none()
@@ -3347,6 +3374,31 @@ impl IslandView {
             .items_center()
             .justify_center()
             .relative()
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                let now = this.now();
+                if now - this.tab_wheel_at > 0.35 {
+                    this.tab_wheel_acc = 0.0;
+                }
+                this.tab_wheel_at = now;
+                let dy = match ev.delta {
+                    ScrollDelta::Lines(p) => {
+                        (p.y / 3.0).clamp(-1.0, 1.0) * island_core::state::TAB_WHEEL_STEP
+                    }
+                    ScrollDelta::Pixels(p) => f32::from(p.y),
+                };
+                if let Some(next) = island_core::state::wheel_step_tab(
+                    &mut this.tab_wheel_acc,
+                    &this.settings.tabs(),
+                    this.island.tab(),
+                    dy,
+                ) {
+                    this.island.select_tab(next);
+                    let oh_to = (this.open_height_now() * this.layout.scale) as f64;
+                    this.oh.retarget(now, oh_to, Spring::OPEN);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .child(
                 div()
                     .id("pin")
@@ -3378,19 +3430,32 @@ impl IslandView {
                         cx.notify();
                     })),
             )
-            .when(self.pin_hover, |d| {
+            .when(multi_media, |d| {
+                let hover_bg = if on_dark_media { 0xffffff1f } else { self.pal.hover };
                 d.child(
                     div()
+                        .id("media-cycle")
                         .absolute()
                         .left(px(24.0 * k))
-                        .top(px(4.0 * k))
-                        .px(px(6.0 * k))
-                        .py(px(1.5 * k))
-                        .rounded_md()
-                        .bg(rgba(self.pal.chip_off_bg))
-                        .text_size(px(10.5 * k))
-                        .text_color(rgb(self.pal.dim))
-                        .child(if pinned { self.tr("Unpin: let it close") } else { self.tr("Pin: keep it open") }),
+                        .top(px(3.0 * k))
+                        .size(px(20.0 * k))
+                        .rounded(px(6.0 * k))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgba(hover_bg)))
+                        .child(
+                            div().opacity(0.72).child(Self::icon(
+                                "icons/arrow-left-right.svg",
+                                11.5 * k,
+                                if on_dark_media { 0xf2f2f5 } else { self.pal.text },
+                            )),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cycle_media(cx);
+                            cx.stop_propagation();
+                        })),
                 )
             })
             .child(icons)
@@ -5072,6 +5137,45 @@ impl IslandView {
                 cx,
                 |t, w, cx| t.edit(w, cx, |s| s.style = Style::Pill),
             ));
+        let mut tabs_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0 * k))
+            .child(
+                div()
+                    .text_size(px(11.0 * k))
+                    .text_color(rgb(p.dim))
+                    .mr(px(2.0 * k))
+                    .child(self.tr("Tabs")),
+            );
+        for tab in Settings::ALL_MAIN_TABS {
+            let on = s.tab_shown(tab);
+            let (id, path): (&'static str, SharedString) = match tab {
+                Tab::Music => ("vis-music", IconName::Music.path()),
+                Tab::Calendar => ("vis-calendar", IconName::Calendar.path()),
+                Tab::Timer => ("vis-timer", IconName::Timer.path()),
+                Tab::Notifications => ("vis-notif", IconName::Bell.path()),
+                Tab::Clipboard => ("vis-clip", IconName::Clipboard.path()),
+                Tab::Shelf => ("vis-shelf", "icons/inbox.svg".into()),
+                Tab::Devices => ("vis-devices", "icons/bluetooth.svg".into()),
+                Tab::Settings => continue,
+            };
+            tabs_row = tabs_row.child(
+                div()
+                    .id(id)
+                    .px(px(7.0 * k))
+                    .py(px(3.5 * k))
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(rgba(if on { p.chip_on_bg } else { p.chip_off_bg }))
+                    .opacity(if on { 1.0 } else { 0.55 })
+                    .child(Self::icon(path, 12.5 * k, if on { p.chip_on_text } else { p.dim }))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.edit(window, cx, |s| s.toggle_tab(tab));
+                    })),
+            );
+        }
         let page = div()
             .flex()
             .flex_col()
@@ -5086,6 +5190,7 @@ impl IslandView {
             )
             .child(idle_row)
             .child(backdrops)
+            .child(tabs_row)
             .child(
                 div()
                     .flex()
