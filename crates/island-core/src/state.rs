@@ -34,31 +34,36 @@ pub fn wheel_step_tab(acc: &mut f32, tabs: &[Tab], current: Tab, dy: f32) -> Opt
     *acc += dy;
     if *acc >= TAB_WHEEL_STEP {
         *acc = (*acc - TAB_WHEEL_STEP).min(TAB_WHEEL_STEP - 0.01);
-        return step_tab(tabs, current, false);
+        let next = step_tab(tabs, current, false);
+        if next.is_none() {
+            *acc = 0.0;
+        }
+        return next;
     }
     if *acc <= -TAB_WHEEL_STEP {
         *acc = (*acc + TAB_WHEEL_STEP).max(-(TAB_WHEEL_STEP - 0.01));
-        return step_tab(tabs, current, true);
+        let next = step_tab(tabs, current, true);
+        if next.is_none() {
+            *acc = 0.0;
+        }
+        return next;
     }
     None
 }
 
-/// Steps left (`right = false`) or right (`right = true`) across the main tabs, excluding `Tab::Settings` (#50).
+/// Steps left (`right = false`) or right (`right = true`) across the main tabs, stopping at the ends
+/// and excluding `Tab::Settings` (#50).
 pub fn step_tab(tabs: &[Tab], current: Tab, right: bool) -> Option<Tab> {
     let main: Vec<Tab> = tabs.iter().copied().filter(|&t| t != Tab::Settings).collect();
     if main.is_empty() {
         return None;
     }
     if let Some(i) = main.iter().position(|&t| t == current) {
-        if main.len() < 2 {
-            return None;
-        }
-        let next = if right {
-            (i + 1) % main.len()
+        if right {
+            (i + 1 < main.len()).then(|| main[i + 1])
         } else {
-            (i + main.len() - 1) % main.len()
-        };
-        Some(main[next])
+            (i > 0).then(|| main[i - 1])
+        }
     } else if current == Tab::Settings {
         Some(if right { main[0] } else { main[main.len() - 1] })
     } else {
@@ -939,8 +944,8 @@ mod tests {
     fn step_tab_scrolls_left_and_right_excluding_settings() {
         let tabs = [Tab::Music, Tab::Calendar, Tab::Timer, Tab::Settings];
         assert_eq!(step_tab(&tabs, Tab::Music, true), Some(Tab::Calendar));
-        assert_eq!(step_tab(&tabs, Tab::Timer, true), Some(Tab::Music));
-        assert_eq!(step_tab(&tabs, Tab::Music, false), Some(Tab::Timer));
+        assert_eq!(step_tab(&tabs, Tab::Timer, true), None);
+        assert_eq!(step_tab(&tabs, Tab::Music, false), None);
         assert_eq!(step_tab(&tabs, Tab::Calendar, false), Some(Tab::Music));
         assert_eq!(step_tab(&tabs, Tab::Settings, true), Some(Tab::Music));
         assert_eq!(step_tab(&tabs, Tab::Settings, false), Some(Tab::Timer));
