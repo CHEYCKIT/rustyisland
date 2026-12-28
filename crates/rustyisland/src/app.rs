@@ -7275,19 +7275,6 @@ impl Render for IslandView {
                     .child(self.osd_content(now)),
             );
         } else if tuck_v >= 0.5 {
-            let dot = self.current_row().is_some_and(|r| r.playing);
-            let dot_alpha = ((tuck_v - 0.5) * 2.0).clamp(0.0, 1.0);
-            shape = shape.child(
-                div()
-                    .size_full()
-                    .opacity(dot_alpha)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(dot, |d| {
-                        d.child(div().size(px(3.0 * k)).rounded_full().bg(rgb(self.accent())))
-                    }),
-            );
         } else if mini_v > 0.5 && (!self.island.hidden() || self.island.hidden_soft()) {
             let mini_alpha = ((mini_v - 0.45) / 0.45).clamp(0.0, 1.0) * (1.0 - tuck_v * 2.0).clamp(0.0, 1.0);
             let content = if now < self.timer_done_until {
