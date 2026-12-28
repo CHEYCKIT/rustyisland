@@ -80,9 +80,6 @@ impl Shelf {
 }
 
 fn display_name(path: &Path) -> String {
-    if let Some(n) = path.file_name().and_then(|s| s.to_str()).filter(|s| !s.is_empty()) {
-        return n.to_string();
-    }
     let full = path.to_string_lossy();
     full.rsplit(['\\', '/']).find(|s| !s.is_empty()).unwrap_or(full.as_ref()).to_string()
 }
