@@ -231,8 +231,8 @@ fn exe_path(id: &str) -> Option<String> {
     exe_path_any(&[candidate_exe(id)])
 }
 
-fn from_exe(id: &str) -> Option<Arc<Raw>> {
-    let path = exe_path(id)?;
+/// Extracts the trimmed icon directly from an executable path (used by the Mic page).
+pub fn for_exe_path(path: &str) -> Option<Arc<Raw>> {
     unsafe {
         let mut info = SHFILEINFOW::default();
         let r = SHGetFileInfoW(
@@ -247,8 +247,13 @@ fn from_exe(id: &str) -> Option<Arc<Raw>> {
         }
         let raw = icon_pixels(info.hIcon);
         let _ = DestroyIcon(info.hIcon);
-        raw
+        raw.map(|r| trim_icon(r, 96))
     }
+}
+
+fn from_exe(id: &str) -> Option<Arc<Raw>> {
+    let path = exe_path(id)?;
+    for_exe_path(&path)
 }
 
 unsafe fn bitmap_pixels(hbm: HBITMAP) -> Option<Arc<Raw>> {

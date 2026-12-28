@@ -5,6 +5,7 @@
 
 use std::io::Cursor;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use image::ImageFormat;
@@ -15,6 +16,9 @@ use windows::Win32::System::DataExchange::{
     RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL,
+};
 use windows::core::w;
 
 use super::image::Raw;
@@ -25,6 +29,50 @@ const CF_UNICODETEXT: u32 = 13;
 const CF_DIBV5: u32 = 17;
 const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 const THUMB_MAX: u32 = 160;
+
+static OWN_WRITING: AtomicBool = AtomicBool::new(false);
+static OWN_SEQ: AtomicU32 = AtomicU32::new(0);
+
+/// Guards an internal clipboard write (clipboard/shelf click-to-paste) so the watcher never re-records it.
+pub fn begin_own_write() {
+    OWN_WRITING.store(true, Ordering::Release);
+}
+
+/// Finishes an internal clipboard write after `CloseClipboard()`, recording its sequence number to ignore.
+pub fn end_own_write() {
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    OWN_SEQ.store(seq, Ordering::Release);
+    OWN_WRITING.store(false, Ordering::Release);
+}
+
+/// Sends `Ctrl+V` into the currently focused window without stealing focus.
+pub fn paste_into_foreground() {
+    let _ = std::thread::Builder::new().name("ri-paste".into()).spawn(|| {
+        std::thread::sleep(Duration::from_millis(45));
+        let key = |vk: VIRTUAL_KEY, up: bool| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() },
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        const VK_V: VIRTUAL_KEY = VIRTUAL_KEY(0x56);
+        let inputs = [
+            key(VK_CONTROL, false),
+            key(VK_V, false),
+            key(VK_V, true),
+            key(VK_CONTROL, true),
+        ];
+        unsafe {
+            let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+        }
+    });
+}
 
 #[derive(Clone, Debug)]
 pub struct ClipImage {
@@ -216,11 +264,17 @@ pub fn spawn(tx: Tx) {
         let mut last = unsafe { GetClipboardSequenceNumber() };
         loop {
             std::thread::sleep(Duration::from_millis(350));
+            if OWN_WRITING.load(Ordering::Acquire) {
+                continue;
+            }
             let now = unsafe { GetClipboardSequenceNumber() };
             if now == last {
                 continue;
             }
             last = now;
+            if now == OWN_SEQ.load(Ordering::Acquire) {
+                continue;
+            }
             if !super::CLIPBOARD_ON.load(std::sync::atomic::Ordering::Relaxed) {
                 continue;
             }
@@ -243,8 +297,10 @@ pub fn spawn(tx: Tx) {
 
 /// Puts `text` on the clipboard (a click on an entry).
 pub fn set_text(text: &str) -> bool {
-    unsafe {
+    begin_own_write();
+    let ok = unsafe {
         if OpenClipboard(None).is_err() {
+            end_own_write();
             return false;
         }
         let ok = (|| {
@@ -264,7 +320,9 @@ pub fn set_text(text: &str) -> bool {
         .is_some();
         let _ = CloseClipboard();
         ok
-    }
+    };
+    end_own_write();
+    ok
 }
 
 /// Puts PNG bytes on the clipboard as both `"PNG"` and a 32-bit bottom-up `CF_DIB` so modern and legacy apps can paste it.
@@ -304,8 +362,10 @@ pub fn set_image(png: &[u8]) -> bool {
             dib[d + 3] = raw[s + 3]; // A
         }
     }
-    unsafe {
+    begin_own_write();
+    let ok = unsafe {
         if OpenClipboard(None).is_err() {
+            end_own_write();
             return false;
         }
         let put = |fmt: u32, bytes: &[u8]| -> bool {
@@ -326,5 +386,7 @@ pub fn set_image(png: &[u8]) -> bool {
         };
         let _ = CloseClipboard();
         ok
-    }
+    };
+    end_own_write();
+    ok
 }

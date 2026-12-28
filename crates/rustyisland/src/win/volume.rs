@@ -88,7 +88,9 @@ pub fn set(v: f32) {
 pub fn set_mute(muted: bool) {
     unsafe {
         if let Some(e) = endpoint() {
-            let _ = e.SetMute(muted, &OWN_CONTEXT);
+            // Zero GUID so OnNotify fires and shows the Mute / Unmute indicator.
+            let zero = GUID::zeroed();
+            let _ = e.SetMute(muted, &zero);
         }
     }
 }

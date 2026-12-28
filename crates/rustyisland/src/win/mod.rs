@@ -11,6 +11,7 @@ pub mod instance;
 pub mod lockkeys;
 pub mod log;
 pub mod media;
+pub mod mic;
 pub mod osd;
 pub mod owner;
 pub mod players;
@@ -54,6 +55,13 @@ pub enum Event {
     SysInfo(sysinfo::SysInfo),
     /// Caps/Num/Scroll Lock toggled (#34).
     LockKeys(lockkeys::LockKeys),
+    /// Best-effort HID Fn Lock toggle (`Some(on)` when hardware reports state, `None` on stateless toggle).
+    FnLock(Option<bool>),
+    /// Active microphone-using apps + Windows default mic mute state + optional OSD notice.
+    Mic {
+        state: mic::MicState,
+        notice: Option<mic::MicNotice>,
+    },
     /// Rusty calendar `.ics` feed snapshot.
     Calendar {
         has_feeds: bool,
@@ -98,6 +106,7 @@ pub fn kept(ev: &Event) -> Option<Event> {
     match ev {
         // without the flag that shows the volume overlay
         Event::Volume { level, muted, .. } => Some(Event::Volume { level: *level, muted: *muted, external: false }),
+        Event::Mic { state, .. } => Some(Event::Mic { state: state.clone(), notice: None }),
         Event::SysInfo(_)
         | Event::LockKeys(_)
         | Event::Calendar { .. }

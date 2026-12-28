@@ -2,35 +2,36 @@
 //! rounded region clipping, topmost management, and monitor/pointer queries.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use gpui_kit::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WIN32_ERROR, WPARAM, LRESULT, GetLastError, SetLastError};
 use windows::Win32::Graphics::Dwm::{
-    DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_EXCLUDED_FROM_PEEK, DWMWA_NCRENDERING_POLICY,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
+    DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_NONE, DWMWA_EXCLUDED_FROM_PEEK, DWMWA_NCRENDERING_POLICY,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, CreateRectRgn, DeleteObject, GetMonitorInfoW, HRGN, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
-    MONITORINFO, MonitorFromPoint, MonitorFromWindow, ScreenToClient,
+    ClientToScreen, CreateRectRgn, DeleteObject, GetMonitorInfoW, GetWindowRgnBox, HRGN, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow, SIMPLEREGION, ScreenToClient,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DROPSHADOW, CallWindowProcW, DefWindowProcW, GCL_STYLE, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC, GetClassLongPtrW,
-    GetClassNameW, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IsWindowVisible, MA_NOACTIVATE, MINMAXINFO,
-    HTTRANSPARENT, SC_MINIMIZE, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-    SWP_NOSIZE, SWP_NOZORDER, SetClassLongPtrW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WM_GETMINMAXINFO,
-    WM_MOUSEACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING, WNDPROC, WindowFromPoint,
-    WS_CAPTION, WS_CLIPSIBLINGS,
-    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-    WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    CS_DROPSHADOW, CallWindowProcW, DefWindowProcW, GCL_STYLE, GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC,
+    GetClassLongPtrW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    HWND_TOPMOST, IsWindow, IsWindowVisible, MA_NOACTIVATE, MINMAXINFO, HTTRANSPARENT, SC_MINIMIZE, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+    SetClassLongPtrW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WM_GETMINMAXINFO, WM_MOUSEACTIVATE,
+    WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING, WNDPROC, WindowFromPoint,
+    WS_CAPTION, WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_WINDOWEDGE,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 use island_core::shape::Shape;
 
 static FOCUSABLE: AtomicBool = AtomicBool::new(false);
+static PREV_FG: AtomicIsize = AtomicIsize::new(0);
 static PREV_PROCS: Mutex<Vec<(isize, isize)>> = Mutex::new(Vec::new());
 
 /// The island's shape in client px, for hit-testing only (#23): what is actually drawn is the DirectComposition swap
@@ -251,6 +252,17 @@ pub fn set_shape(hwnd: HWND, x0: i32, y0: i32, x1: i32, y1: i32, top: i32, botto
 /// animating or typing.
 fn set_gdi_region(hwnd: HWND, left: i32, top: i32, right: i32, bottom: i32) {
     unsafe {
+        // Avoid redundant SetWindowRgn calls: Windows unhides the cursor ("Hide pointer while typing")
+        // whenever a visible window's region is replaced.
+        let mut cur = RECT::default();
+        if GetWindowRgnBox(hwnd, &mut cur) == SIMPLEREGION
+            && cur.left == left
+            && cur.top == top
+            && cur.right == right
+            && cur.bottom == bottom
+        {
+            return;
+        }
         let rgn = CreateRectRgn(left, top, right, bottom);
         let _ = SetLastError(WIN32_ERROR(0));
         let prev = SetWindowRgnReal(hwnd, rgn, 0);
@@ -334,6 +346,70 @@ pub fn force_topmost(hwnd: HWND) {
     }
 }
 
+/// Re-asserts topmost ONLY when `WS_EX_TOPMOST` was cleared or a visible, non-cloaked window
+/// actually sits above the island's active rect in Z-order. Avoids periodic `SetWindowPos` calls
+/// that otherwise reset Windows' "Hide pointer while typing" (`SPI_GETMOUSEVANISH`) and flash the cursor.
+pub fn ensure_topmost(hwnd: HWND) {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if ex & WS_EX_TOPMOST.0 == 0 {
+            force_topmost(hwnd);
+            return;
+        }
+        let mut wr = RECT::default();
+        if GetWindowRect(hwnd, &mut wr).is_err() {
+            return;
+        }
+        let active = {
+            let shapes = SHAPES.lock().unwrap_or_else(|e| e.into_inner());
+            shapes.iter().find(|(h, _)| *h == hwnd.0 as isize).map(|(_, s)| {
+                let (l, t, r, b) = s.bounding_rect(0, wr.right - wr.left, wr.bottom - wr.top);
+                RECT { left: wr.left + l, top: wr.top + t, right: wr.left + r, bottom: wr.top + b }
+            })
+        }
+        .unwrap_or(wr);
+        if active.right <= active.left || active.bottom <= active.top {
+            return;
+        }
+        let mut cur = hwnd;
+        let mut covered = false;
+        while let Ok(prev) = GetWindow(cur, GW_HWNDPREV) {
+            if prev.0.is_null() {
+                break;
+            }
+            cur = prev;
+            if !IsWindowVisible(prev).as_bool() {
+                continue;
+            }
+            let mut cloaked: u32 = 0;
+            let _ = DwmGetWindowAttribute(
+                prev,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut u32 as *mut _,
+                size_of::<u32>() as u32,
+            );
+            if cloaked != 0 {
+                continue;
+            }
+            let mut pr = RECT::default();
+            if GetWindowRect(prev, &mut pr).is_ok()
+                && pr.right > pr.left
+                && pr.bottom > pr.top
+                && pr.left < active.right
+                && pr.right > active.left
+                && pr.top < active.bottom
+                && pr.bottom > active.top
+            {
+                covered = true;
+                break;
+            }
+        }
+        if covered {
+            force_topmost(hwnd);
+        }
+    }
+}
+
 /// The island takes keyboard focus while a text field is in use (the clipboard search), and gives it back after.
 pub fn set_focusable(hwnd: HWND, focusable: bool) {
     FOCUSABLE.store(focusable, Ordering::Relaxed);
@@ -345,7 +421,16 @@ pub fn set_focusable(hwnd: HWND, focusable: bool) {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new);
         }
         if focusable {
+            let fg = GetForegroundWindow();
+            if !fg.0.is_null() && fg != hwnd {
+                PREV_FG.store(fg.0 as isize, Ordering::Relaxed);
+            }
             let _ = SetForegroundWindow(hwnd);
+        } else {
+            let prev = HWND(PREV_FG.swap(0, Ordering::Relaxed) as *mut _);
+            if GetForegroundWindow() == hwnd && !prev.0.is_null() && IsWindow(Some(prev)).as_bool() {
+                let _ = SetForegroundWindow(prev);
+            }
         }
     }
 }

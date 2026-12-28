@@ -71,11 +71,25 @@ fn register_rusty_font(cx: &App) {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum OsdKind {
     Volume { muted: bool },
     Brightness,
     LockKey { key: LockKeyKind, on: bool },
+    Toggle {
+        icon: &'static str,
+        label: String,
+        state: ToggleState,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToggleState {
+    On,
+    Off,
+    Muted,
+    Unmuted,
+    Toggled,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -241,6 +255,23 @@ fn palette(dark: bool, rusty: bool, look: Option<&RustyLook>) -> Pal {
 fn frac_in(b: &Bounds<Pixels>, x: Pixels) -> f32 {
     let w = f32::from(b.size.width).max(1.0);
     ((f32::from(x) - f32::from(b.origin.x)) / w).clamp(0.0, 1.0)
+}
+
+fn seek_frac_for_style(b: &Bounds<Pixels>, x: Pixels, style: ProgressStyle, scale: f32) -> f32 {
+    if style != ProgressStyle::Hearts {
+        return frac_in(b, x);
+    }
+    let pad = 5.0 * scale;
+    let w = f32::from(b.size.width);
+    let span = (w - pad * 2.0).max(1.0);
+    let count = ((span / (12.8 * scale)).floor() as usize).clamp(18, 30);
+    let rel = (f32::from(x) - f32::from(b.origin.x) - pad).clamp(0.0, span);
+    let raw = rel / span;
+    if count <= 1 {
+        return raw;
+    }
+    let idx = (raw * (count - 1) as f32).round().clamp(0.0, (count - 1) as f32);
+    idx / (count - 1) as f32
 }
 
 /// Set when rustyfiles is a portable copy: the island then keeps its files in the add-on's own folder inside it.
@@ -505,6 +536,7 @@ pub fn run() {
             win::clipboard::spawn(events.clone());
             let toast_cmd = win::toasts::spawn(events.clone());
             win::volume::spawn(events.clone());
+            win::mic::spawn(events.clone());
             win::brightness::spawn(events.clone());
             win::sysinfo::spawn(events.clone());
             win::lockkeys::spawn(events.clone());
@@ -813,6 +845,8 @@ struct IslandView {
     /// Hold player reports briefly after a user seek so the bar never snaps back.
     seek_hold: HashMap<String, Instant>,
     drag_seek: Option<f32>,
+    /// Tracks `(forward, at)` for invisible ±5s double-click zones flanking the volume slider.
+    last_seek_tap: Option<(bool, Instant)>,
     notif_scroll: ScrollHandle,
     device_scroll: ScrollHandle,
     clip_scroll: ScrollHandle,
@@ -855,6 +889,12 @@ struct IslandView {
     cal_selected: Option<CalDate>,
     /// The Calendar tab shows the whole month instead of one week.
     cal_month: bool,
+    /// Active microphone-using apps and Windows default mic mute state.
+    mic: win::mic::MicState,
+    /// When true on the Music tab (and mic is active), show the Mic/Deafen control page.
+    music_page_mic: bool,
+    /// Preferred mic-using app exe when multiple apps use the mic simultaneously.
+    selected_mic_exe: Option<String>,
     /// System battery, 12h/24h locale time, date, and calendar names.
     sysinfo: SysInfo,
     /// Caps/Num/Scroll Lock toggle state, for the lock-key OSD (#34).
@@ -1139,6 +1179,7 @@ impl IslandView {
             shown: HashMap::new(),
             seek_hold: HashMap::new(),
             drag_seek: None,
+            last_seek_tap: None,
             notif_scroll: ScrollHandle::new(),
             device_scroll: ScrollHandle::new(),
             clip_scroll: ScrollHandle::new(),
@@ -1169,6 +1210,9 @@ impl IslandView {
             cal_events: Vec::new(),
             cal_selected: None,
             cal_month: false,
+            mic: win::mic::MicState::default(),
+            music_page_mic: false,
+            selected_mic_exe: None,
             sysinfo,
             lock_keys,
             timer: Timer::new(),
@@ -1331,7 +1375,7 @@ impl IslandView {
         if self.island.visible() && !self.menu_open && !self.island.tucked() && now - self.last_topmost > 2.0 {
             self.last_topmost = now;
             if let Some(h) = self.hwnd {
-                win::window::force_topmost(h);
+                win::window::ensure_topmost(h);
             }
         }
 
@@ -1655,19 +1699,31 @@ impl IslandView {
                     if external {
                         win::log::log(&format!("volume event: {level:.2} muted={muted}"));
                     }
+                    let prev_level = self.volume;
+                    let prev_muted = self.muted;
                     if self.drag_vol.is_none() {
                         self.volume = level;
                         self.muted = muted;
                     }
                     if external && !self.island.hidden_by_fullscreen() && self.osd_here() {
-                        let was_osd = self.osd_active(now);
-                        self.osd_kind = Some(OsdKind::Volume { muted });
-                        self.osd_until = now + 2.2;
-                        let target = if muted { 0.0 } else { level as f64 };
-                        if was_osd {
-                            self.osd_val.retarget(now, target, Spring::new(32.0, 1.0));
+                        let mute_toggled = muted != prev_muted && (level - prev_level).abs() < 0.005;
+                        if mute_toggled {
+                            self.osd_kind = Some(OsdKind::Toggle {
+                                icon: if muted { "icons/volume-x.svg" } else { "icons/volume-2.svg" },
+                                label: self.tr("Audio"),
+                                state: if muted { ToggleState::Muted } else { ToggleState::Unmuted },
+                            });
+                            self.osd_until = now + 2.2;
                         } else {
-                            self.osd_val = Anim::new(target, Spring::new(32.0, 1.0));
+                            let was_osd = self.osd_active(now);
+                            self.osd_kind = Some(OsdKind::Volume { muted });
+                            self.osd_until = now + 2.2;
+                            let target = if muted { 0.0 } else { level as f64 };
+                            if was_osd {
+                                self.osd_val.retarget(now, target, Spring::new(32.0, 1.0));
+                            } else {
+                                self.osd_val = Anim::new(target, Spring::new(32.0, 1.0));
+                            }
                         }
                     }
                 }
@@ -1699,6 +1755,58 @@ impl IslandView {
                     if let Some((key, on)) = changed {
                         if !self.island.hidden_by_fullscreen() && self.osd_here() {
                             self.osd_kind = Some(OsdKind::LockKey { key, on });
+                            self.osd_until = now + 2.2;
+                        }
+                    }
+                }
+                Event::FnLock(state) => {
+                    if !self.island.hidden_by_fullscreen() && self.osd_here() {
+                        self.osd_kind = Some(OsdKind::Toggle {
+                            icon: "icons/keyboard.svg",
+                            label: self.tr("Fn Lock"),
+                            state: match state {
+                                Some(true) => ToggleState::On,
+                                Some(false) => ToggleState::Off,
+                                None => ToggleState::Toggled,
+                            },
+                        });
+                        self.osd_until = now + 2.2;
+                    }
+                }
+                Event::Mic { state, notice } => {
+                    let had_apps = !self.mic.apps.is_empty();
+                    for app in &state.apps {
+                        if let Some(icon) = &app.icon {
+                            self.keep_img(icon);
+                        }
+                    }
+                    self.mic = state;
+                    if self.mic.apps.is_empty() {
+                        self.music_page_mic = false;
+                        self.selected_mic_exe = None;
+                    } else if !had_apps && self.current_row().is_none() {
+                        self.music_page_mic = true;
+                    }
+                    self.prune_imgs();
+                    if let Some(n) = notice {
+                        if !self.island.hidden_by_fullscreen() && self.osd_here() {
+                            self.osd_kind = Some(match n {
+                                win::mic::MicNotice::MicMute(muted) => OsdKind::Toggle {
+                                    icon: if muted { "icons/mic-off.svg" } else { "icons/mic.svg" },
+                                    label: self.tr("Microphone"),
+                                    state: if muted { ToggleState::Muted } else { ToggleState::Unmuted },
+                                },
+                                win::mic::MicNotice::AppMute { app, muted } => OsdKind::Toggle {
+                                    icon: if muted { "icons/volume-x.svg" } else { "icons/volume-2.svg" },
+                                    label: app,
+                                    state: if muted { ToggleState::Muted } else { ToggleState::Unmuted },
+                                },
+                                win::mic::MicNotice::Deafen(on) => OsdKind::Toggle {
+                                    icon: if on { "icons/headphone-off.svg" } else { "icons/headphones.svg" },
+                                    label: self.tr("Deafen"),
+                                    state: if on { ToggleState::On } else { ToggleState::Off },
+                                },
+                            });
                             self.osd_until = now + 2.2;
                         }
                     }
@@ -2033,6 +2141,7 @@ impl IslandView {
             .map(|a| Arc::as_ptr(a) as usize)
             .chain(self.toast_icons.values().map(|a| Arc::as_ptr(a) as usize))
             .chain(self.shelf_icons.values().map(|a| Arc::as_ptr(a) as usize))
+            .chain(self.mic.apps.iter().filter_map(|a| a.icon.as_ref()).map(|a| Arc::as_ptr(a) as usize))
             .chain(
                 self.clip_images
                     .values()
@@ -2096,6 +2205,38 @@ impl IslandView {
     fn cycle_media(&mut self, cx: &mut Context<Self>) {
         let sessions = self.sessions();
         let current = self.current_row().map(|r| r.app.as_str());
+        let has_mic = !self.mic.apps.is_empty();
+        let allowed = media::allowed_sessions(&sessions, &self.filter);
+        if self.music_page_mic {
+            if let Some(first) = allowed.first() {
+                self.music_page_mic = false;
+                self.selected_media = Some(first.app.clone());
+                self.drag_seek = None;
+                self.play_override = None;
+                self.change = None;
+                self.leaving_cover = None;
+                self.leaving_blur = None;
+                let (sig, hash) = match self.current_row() {
+                    Some(r) => (Some((r.app.clone(), r.title.clone(), r.artist.clone())), r.cover_hash),
+                    None => (None, 0),
+                };
+                self.last_sig = sig;
+                self.last_cover_hash = hash;
+                self.wash_img.borrow_mut().take();
+                self.prune_imgs();
+                cx.notify();
+            }
+            return;
+        }
+        let is_last_media = allowed.len() <= 1
+            || current.is_some_and(|cur| allowed.last().is_some_and(|last| last.app == cur));
+        if has_mic && is_last_media {
+            self.music_page_mic = true;
+            self.drag_seek = None;
+            self.wash_img.borrow_mut().take();
+            cx.notify();
+            return;
+        }
         if let Some(next) = media::cycle_next(&sessions, &self.filter, current) {
             self.selected_media = Some(next);
             self.drag_seek = None;
@@ -2209,6 +2350,7 @@ impl IslandView {
         if self.tuck.target() != 0.0 {
             self.tuck.retarget(self.now(), 0.0, Spring::OPEN);
         }
+        self.island.pointer(self.now(), true);
         self.island.select_tab(Tab::Shelf);
         self.island.reveal_and_open();
         self.tx.send(Event::ShelfAdd(paths));
@@ -2352,7 +2494,7 @@ impl IslandView {
             let (ct, cb) = l.closed_radii;
             l.closed_radii = (ct * (1.0 - tuck_v), cb + (w.h * 0.5 - cb) * tuck_v);
         }
-        let h = (self.oh.value(now) as f32).clamp(32.0, l.open.h);
+        let h = (self.oh.value(now) as f32).clamp(32.0, l.open.h.max(32.0));
         l.open = RectF::new(l.open.x, l.open.y, l.open.w, h);
         l
     }
@@ -2380,6 +2522,8 @@ impl IslandView {
         let ear_px = if ear > 0.5 && rt == 0 { (ear * scale).round() as i32 } else { 0 };
         let max_w = (l.window.w * scale).round() as i32;
         let max_h = (l.window.h * scale).round() as i32;
+        let max_w = max_w.max(0);
+        let max_h = max_h.max(0);
         let x0 = ((r.x * scale).round() as i32).clamp(0, max_w);
         let y0 = ((r.y * scale).round() as i32).clamp(0, max_h);
         let x1 = ((r.right() * scale).round() as i32).clamp(x0, max_w);
@@ -2700,9 +2844,10 @@ impl IslandView {
                 let y1 = y0 + f32::from(b.size.height);
                 let w = (x1 - x0).max(0.0);
                 let h = (y1 - y0).max(0.0);
-                let t = top.clamp(0.0, (w * 0.5).min(h * 0.5));
-                let u = bottom.clamp(0.0, (w * 0.5).min(h * 0.5));
-                let e = ear.clamp(0.0, (h - u).max(0.0).min(h * 0.45));
+                let half = (w * 0.5).min(h * 0.5).max(0.0);
+                let t = top.clamp(0.0, half);
+                let u = bottom.clamp(0.0, half);
+                let e = ear.clamp(0.0, (h - u).max(0.0).min((h * 0.45).max(0.0)));
                 let at = |x: f32, y: f32| point(px(x), px(y));
                 let mut pb = PathBuilder::fill();
                 pb.move_to(at(x0 + t - e, y0));
@@ -3416,7 +3561,7 @@ impl IslandView {
                 cx,
             ));
 
-        let show_palette = self.island.tab() == Tab::Music;
+        let show_palette = self.island.tab() == Tab::Music && !self.show_mic_page();
         let pal_on = self.settings.music_blur;
         let pal_bg = if on_dark_media {
             if pal_on { 0xffffff22 } else { 0xffffff0e }
@@ -3435,8 +3580,9 @@ impl IslandView {
 
         let hwnd = self.hwnd;
         let view_scale = self.scale;
-        let multi_media = self.island.tab() == Tab::Music
-            && media::allowed_sessions(&self.sessions(), &self.filter).len() > 1;
+        let has_mic = !self.mic.apps.is_empty();
+        let media_pages = media::allowed_sessions(&self.sessions(), &self.filter).len() + usize::from(has_mic);
+        let multi_media = self.island.tab() == Tab::Music && media_pages > 1;
         div()
             .w_full()
             .flex_none()
@@ -3527,11 +3673,30 @@ impl IslandView {
                         .cursor_pointer()
                         .hover(move |s| s.bg(rgba(hover_bg)))
                         .child(
-                            div().opacity(0.72).child(Self::icon(
-                                "icons/arrow-left-right.svg",
-                                11.5 * k,
-                                if on_dark_media { 0xf2f2f5 } else { self.pal.text },
-                            )),
+                            div()
+                                .size_full()
+                                .relative()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    div().opacity(0.72).child(Self::icon(
+                                        "icons/arrow-left-right.svg",
+                                        11.5 * k,
+                                        if on_dark_media { 0xf2f2f5 } else { self.pal.text },
+                                    )),
+                                )
+                                .when(has_mic, |d| {
+                                    d.child(
+                                        div()
+                                            .absolute()
+                                            .right(px(1.5 * k))
+                                            .top(px(1.5 * k))
+                                            .size(px(5.0 * k))
+                                            .rounded_full()
+                                            .bg(rgb(if self.mic.mic_muted { 0xef4444 } else { 0x22c55e })),
+                                    )
+                                }),
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.cycle_media(cx);
@@ -3684,6 +3849,232 @@ impl IslandView {
         )
     }
 
+    fn show_mic_page(&self) -> bool {
+        !self.mic.apps.is_empty() && (self.music_page_mic || self.current_row().is_none())
+    }
+
+    fn active_mic_app(&self) -> Option<&win::mic::MicApp> {
+        if let Some(exe) = self.selected_mic_exe.as_deref() {
+            if let Some(found) = self.mic.apps.iter().find(|a| a.exe == exe) {
+                return Some(found);
+            }
+        }
+        self.mic.apps.first()
+    }
+
+    fn mic_body(&self, cx: &mut Context<Self>) -> Div {
+        let k = self.layout.scale;
+        let p = self.pal;
+        let Some(app) = self.active_mic_app().cloned() else {
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgb(p.dim))
+                .child(self.tr("Nothing is playing"));
+        };
+        let mic_muted = self.mic.mic_muted;
+        let app_muted = app.app_muted;
+        let deafened = mic_muted && app_muted;
+        let status_text = if deafened {
+            self.tr("Deafened")
+        } else if mic_muted {
+            self.tr("Mic muted")
+        } else if app_muted {
+            self.tr("App audio muted")
+        } else {
+            self.tr("Using microphone")
+        };
+        let icon_img = app.icon.as_ref().and_then(|r| self.imgs.get(&(Arc::as_ptr(r) as usize))).map(|(_, i)| i.clone());
+        let mono = app
+            .name
+            .chars()
+            .find(|c| c.is_alphanumeric())
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_else(|| "M".to_string());
+        let dot_col = if mic_muted { 0xef4444 } else { 0x22c55e };
+
+        let app_card = div()
+            .size(px(44.0 * k))
+            .flex_none()
+            .relative()
+            .rounded(px(11.0 * k))
+            .bg(rgba(p.card))
+            .border_1()
+            .border_color(rgba(p.sep))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(match icon_img {
+                Some(i) => img(i).size(px(28.0 * k)).object_fit(ObjectFit::Contain).into_any_element(),
+                None => div()
+                    .text_size(px(18.0 * k))
+                    .font_family(self.display_font.clone())
+                    .text_color(rgb(p.text))
+                    .child(mono)
+                    .into_any_element(),
+            })
+            .child(
+                div()
+                    .absolute()
+                    .right(px(-2.0 * k))
+                    .bottom(px(-2.0 * k))
+                    .size(px(10.0 * k))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(rgb(0x111114))
+                    .bg(rgb(dot_col)),
+            );
+
+        let multi_mic = self.mic.apps.len() > 1;
+        let header = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(12.0 * k))
+            .child(app_card)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0 * k))
+                    .child(
+                        div()
+                            .text_size(px(15.0 * k))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(p.text))
+                            .truncate()
+                            .child(app.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5 * k))
+                            .text_color(rgb(if deafened || mic_muted { 0xef4444 } else { p.dim }))
+                            .truncate()
+                            .child(status_text),
+                    ),
+            )
+            .when(multi_mic, |d| {
+                let cur_exe = app.exe.clone();
+                d.child(
+                    div()
+                        .id("mic-app-next")
+                        .px(px(8.0 * k))
+                        .h(px(22.0 * k))
+                        .rounded_full()
+                        .bg(rgba(p.chip_off_bg))
+                        .hover(|s| s.bg(rgba(p.hover)))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .text_size(px(10.5 * k))
+                        .text_color(rgb(p.dim))
+                        .child(format!("1/{}", self.mic.apps.len()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(pos) = this.mic.apps.iter().position(|a| a.exe == cur_exe) {
+                                let next = &this.mic.apps[(pos + 1) % this.mic.apps.len()];
+                                this.selected_mic_exe = Some(next.exe.clone());
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        })),
+                )
+            });
+
+        let btn = |id: &'static str, icon_path: &'static str, label: String, active: bool| {
+            let bg = if active { 0xef44442e } else { p.card };
+            let hover_bg = if active { 0xef444442 } else { p.hover };
+            let border = if active { 0xef444478 } else { p.sep };
+            let fg = if active { 0xf87171 } else { p.text };
+            div()
+                .id(id)
+                .flex_1()
+                .h(px(54.0 * k))
+                .rounded(px(12.0 * k))
+                .bg(rgba(bg))
+                .hover(move |s| s.bg(rgba(hover_bg)))
+                .border_1()
+                .border_color(rgba(border))
+                .cursor_pointer()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(5.0 * k))
+                .child(Self::icon(icon_path, 16.0 * k, fg))
+                .child(
+                    div()
+                        .text_size(px(10.5 * k))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(fg))
+                        .truncate()
+                        .child(label),
+                )
+        };
+
+        let app_pid_1 = app.pid;
+        let app_exe_1 = app.exe.clone();
+        let app_name_1 = app.name.clone();
+        let app_pid_2 = app.pid;
+        let app_exe_2 = app.exe.clone();
+
+        let controls = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0 * k))
+            .child(
+                btn(
+                    "mic-mute-btn",
+                    if mic_muted { "icons/mic-off.svg" } else { "icons/mic.svg" },
+                    if mic_muted { self.tr("Unmute mic") } else { self.tr("Mute mic") },
+                    mic_muted,
+                )
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    win::mic::set_mic_mute(!mic_muted);
+                    cx.stop_propagation();
+                })),
+            )
+            .child(
+                btn(
+                    "mic-app-mute-btn",
+                    if app_muted { "icons/volume-x.svg" } else { "icons/volume-2.svg" },
+                    if app_muted { self.tr("Unmute app") } else { self.tr("Mute app") },
+                    app_muted,
+                )
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    win::mic::set_app_mute(app_pid_1, app_exe_1.clone(), app_name_1.clone(), !app_muted);
+                    cx.stop_propagation();
+                })),
+            )
+            .child(
+                btn(
+                    "mic-deafen-btn",
+                    if deafened { "icons/headphone-off.svg" } else { "icons/headphones.svg" },
+                    if deafened { self.tr("Undeafen") } else { self.tr("Deafen") },
+                    deafened,
+                )
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    win::mic::set_deafen(app_pid_2, app_exe_2.clone(), !deafened);
+                    cx.stop_propagation();
+                })),
+            );
+
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .justify_between()
+            .py(px(4.0 * k))
+            .child(header)
+            .child(controls)
+    }
+
     fn music_body(
         &self,
         now: f64,
@@ -3691,6 +4082,9 @@ impl IslandView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        if self.show_mic_page() {
+            return self.mic_body(cx);
+        }
         let k = self.layout.scale;
         let text_col = if on_dark_media {
             0xf4f4f7
@@ -4101,13 +4495,13 @@ impl IslandView {
                                 }
                             }))
                             .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                let f = frac_in(&seek_b2.get(), ev.position.x);
+                                let f = seek_frac_for_style(&seek_b2.get(), ev.position.x, this.settings.progress_style, this.layout.scale);
                                 this.drag_seek = Some(f);
                                 cx.stop_propagation();
                                 cx.notify();
                             }))
                             .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
-                                let f = frac_in(&seek_b3.get(), ev.position.x);
+                                let f = seek_frac_for_style(&seek_b3.get(), ev.position.x, this.settings.progress_style, this.layout.scale);
                                 this.seek_hover = Some(f);
                                 if this.drag_seek.is_some() {
                                     if ev.pressed_button == Some(MouseButton::Left) {
@@ -4120,7 +4514,7 @@ impl IslandView {
                             }))
                             .on_mouse_up(MouseButton::Left, cx.listener(move |this, ev: &MouseUpEvent, _, cx| {
                                 if this.drag_seek.is_some() {
-                                    this.drag_seek = Some(frac_in(&seek_b4.get(), ev.position.x));
+                                    this.drag_seek = Some(seek_frac_for_style(&seek_b4.get(), ev.position.x, this.settings.progress_style, this.layout.scale));
                                     this.commit_seek(&seek_app2);
                                 }
                                 cx.stop_propagation();
@@ -4136,13 +4530,31 @@ impl IslandView {
                             .text_size(px(11.0 * k))
                             .text_color(rgba(dim_col))
                             .child(div().w(px(44.0 * k)).child(media::clock(shown_pos)))
-                            .child(
+                            .child({
+                                let back_app = row.app.clone();
+                                let fwd_app = row.app.clone();
                                 div()
                                     .flex_1()
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .id("seek-back-5")
+                                            .flex_1()
+                                            .h(px(20.0 * k))
+                                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                                let now_t = Instant::now();
+                                                let is_dbl = ev.click_count >= 2
+                                                    || this.last_seek_tap.is_some_and(|(fwd, at)| !fwd && now_t.duration_since(at) <= Duration::from_millis(450));
+                                                this.last_seek_tap = Some((false, now_t));
+                                                if is_dbl {
+                                                    this.seek_by(&back_app, -5.0);
+                                                    cx.stop_propagation();
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
                                     .child(
                                         div()
                                             .relative()
@@ -4220,8 +4632,25 @@ impl IslandView {
                                                         .child(format!("{}%", (vol * 100.0).round() as i32)),
                                                 )
                                             }),
-                                    ),
-                            )
+                                    )
+                                    .child(
+                                        div()
+                                            .id("seek-fwd-5")
+                                            .flex_1()
+                                            .h(px(20.0 * k))
+                                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                                let now_t = Instant::now();
+                                                let is_dbl = ev.click_count >= 2
+                                                    || this.last_seek_tap.is_some_and(|(fwd, at)| fwd && now_t.duration_since(at) <= Duration::from_millis(450));
+                                                this.last_seek_tap = Some((true, now_t));
+                                                if is_dbl {
+                                                    this.seek_by(&fwd_app, 5.0);
+                                                    cx.stop_propagation();
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                            })
                             .child(div().w(px(44.0 * k)).flex().justify_end().child(format!("-{}", media::clock((dur - shown_pos).max(0.0))))),
                     ),
             )
@@ -4243,6 +4672,30 @@ impl IslandView {
         self.shown
             .insert(app.to_string(), (r.title.clone(), secs, Instant::now()));
         self.seek_hold.insert(app.to_string(), Instant::now());
+        let _ = self.media_cmd.send(Cmd::Seek(app.to_string(), secs));
+    }
+
+    fn seek_by(&mut self, app: &str, delta_secs: f64) {
+        let elapsed = self.row_at.elapsed().as_secs_f64();
+        for r in &mut self.rows {
+            if r.playing {
+                r.position += elapsed;
+                if r.duration > 0.0 {
+                    r.position = r.position.min(r.duration);
+                }
+            }
+        }
+        self.row_at = Instant::now();
+        let Some(r) = self.rows.iter_mut().find(|r| r.app == app) else {
+            return;
+        };
+        if r.duration <= 0.0 {
+            return;
+        }
+        let secs = (r.position + delta_secs).clamp(0.0, r.duration);
+        r.position = secs;
+        self.shown.insert(app.to_string(), (r.title.clone(), secs, self.row_at));
+        self.seek_hold.insert(app.to_string(), self.row_at);
         let _ = self.media_cmd.send(Cmd::Seek(app.to_string(), secs));
     }
 
@@ -4429,8 +4882,9 @@ impl IslandView {
         let max = f32::from(handle.max_offset().y);
         let view = f32::from(handle.bounds().size.height);
         let thumb = (max > 1.0 && view > 1.0).then(|| {
-            let th = (view * view / (view + max)).clamp(18.0 * k, view);
-            let at = (-f32::from(handle.offset().y) / max).clamp(0.0, 1.0) * (view - th);
+            let min_th = (18.0 * k).min(view);
+            let th = (view * view / (view + max)).clamp(min_th, view);
+            let at = (-f32::from(handle.offset().y) / max).clamp(0.0, 1.0) * (view - th).max(0.0);
             div().absolute().right(px(0.0)).top(px(at)).w(px(3.0 * k)).h(px(th)).rounded_full().bg(rgba(self.pal.sep))
         });
         div()
@@ -4649,12 +5103,21 @@ impl IslandView {
                             })),
                     ),
             )
-            .on_click(cx.listener(move |_, _, _, _| {
-                if let Some(png) = &copy_png {
-                    win::clipboard::set_image(png);
-                } else if img_meta.is_none() {
-                    win::clipboard::set_text(&text);
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.searching {
+                    this.end_search();
                 }
+                let ok = if let Some(png) = &copy_png {
+                    win::clipboard::set_image(png)
+                } else if img_meta.is_none() {
+                    win::clipboard::set_text(&text)
+                } else {
+                    false
+                };
+                if ok {
+                    win::clipboard::paste_into_foreground();
+                }
+                cx.stop_propagation();
             }))
     }
 
@@ -4902,12 +5365,21 @@ impl IslandView {
                                 cx.notify();
                             })),
                     )
-                    .on_click(cx.listener(move |_, _, _, _| {
-                        if let Some(png) = &copy_png {
-                            win::clipboard::set_image(png);
-                        } else if img_meta.is_none() {
-                            win::clipboard::set_text(&text);
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.searching {
+                            this.end_search();
                         }
+                        let ok = if let Some(png) = &copy_png {
+                            win::clipboard::set_image(png)
+                        } else if img_meta.is_none() {
+                            win::clipboard::set_text(&text)
+                        } else {
+                            false
+                        };
+                        if ok {
+                            win::clipboard::paste_into_foreground();
+                        }
+                        cx.stop_propagation();
                     })),
             );
         }
@@ -4987,8 +5459,8 @@ impl IslandView {
             .flex_row()
             .items_center()
             .gap(px(6.0 * k))
-            .px(px(6.0 * k))
-            .py(px(3.0 * k))
+            .px(px(7.0 * k))
+            .py(px(2.5 * k))
             .rounded_md()
             .cursor_pointer()
             .hover(|s| s.bg(rgba(p.hover)))
@@ -5020,11 +5492,23 @@ impl IslandView {
         let k = self.layout.scale;
         let p = self.pal;
         let s = &self.settings;
-        let left = div()
-            .flex_1()
-            .min_w(px(0.0))
-            .flex()
-            .flex_col()
+        let sep = rgba(p.sep);
+        let group_shell = |k: f32, bg: u32, border: u32| {
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .rounded_md()
+                .bg(rgba(bg))
+                .border_1()
+                .border_color(rgba(border))
+                .overflow_hidden()
+        };
+        let divider = |k: f32, color| {
+            div().w_full().h(px(1.0)).bg(color)
+        };
+        let left = group_shell(k, p.chip_off_bg, p.sep)
             .child(self.toggle(
                 "t-hover",
                 self.tr("Open on hover"),
@@ -5032,6 +5516,7 @@ impl IslandView {
                 cx,
                 |s| s.open_on_hover = !s.open_on_hover,
             ))
+            .child(divider(k, sep))
             .child(self.toggle(
                 "t-visibility",
                 format!(
@@ -5060,6 +5545,7 @@ impl IslandView {
                     }
                 },
             ))
+            .child(divider(k, sep))
             .child(self.toggle(
                 "t-full",
                 self.tr("Hide in full screen"),
@@ -5067,6 +5553,7 @@ impl IslandView {
                 cx,
                 |s| s.hide_on_fullscreen = !s.hide_on_fullscreen,
             ))
+            .child(divider(k, sep))
             .child(self.toggle(
                 "t-max",
                 self.tr("Hide when maximized"),
@@ -5074,6 +5561,7 @@ impl IslandView {
                 cx,
                 |s| s.hide_on_maximized = !s.hide_on_maximized,
             ))
+            .child(divider(k, sep))
             .child(self.toggle(
                 "t-pause",
                 self.tr("Pause other players"),
@@ -5081,11 +5569,7 @@ impl IslandView {
                 cx,
                 |s| s.music_pause_others = !s.music_pause_others,
             ));
-        let right = div()
-            .flex_1()
-            .min_w(px(0.0))
-            .flex()
-            .flex_col()
+        let right = group_shell(k, p.chip_off_bg, p.sep)
             .child(self.toggle(
                 "t-minichange",
                 self.tr("Mini player on new song"),
@@ -5093,6 +5577,7 @@ impl IslandView {
                 cx,
                 |s| s.mini_on_change = !s.mini_on_change,
             ))
+            .child(divider(k, sep))
             .child(self.toggle(
                 "t-keep",
                 self.tr("Keep clipboard history"),
@@ -5100,6 +5585,7 @@ impl IslandView {
                 cx,
                 |s| s.clipboard_persist = !s.clipboard_persist,
             ))
+            .child(divider(k, sep))
             .child(self.toggle(
                 "t-start",
                 self.tr("Start with Windows"),
@@ -5107,6 +5593,7 @@ impl IslandView {
                 cx,
                 |s| s.start_with_windows = !s.start_with_windows,
             ))
+            .child(divider(k, sep))
             .child(self.toggle(
                 "t-close-rf",
                 self.tr("Close with rustyfiles"),
@@ -5114,6 +5601,7 @@ impl IslandView {
                 cx,
                 |s| s.close_with_rustyfiles = !s.close_with_rustyfiles,
             ))
+            .child(divider(k, sep))
             .child({
                 let display_count = sorted_displays(cx).len();
                 self.toggle(
@@ -5134,12 +5622,12 @@ impl IslandView {
                     },
                 )
             });
-        let mut idle_row = div()
-            .w_full()
+        let mut idle_chips = div()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(4.0 * k))
+            .flex_wrap()
+            .gap(px(3.0 * k))
             .child(
                 div()
                     .text_size(px(10.5 * k))
@@ -5166,7 +5654,7 @@ impl IslandView {
                     t.edit(w, cx, |s| s.toggle_idle_widget(mode));
                 }
             });
-            idle_row = idle_row.child(div().when(capped, |d| d.opacity(0.4).cursor_default()).child(chip));
+            idle_chips = idle_chips.child(div().when(capped, |d| d.opacity(0.4).cursor_default()).child(chip));
         }
         // In the gap between Idle chips and Sound: cycles through the Music progress-bar styles.
         let pstyle = s.progress_style;
@@ -5178,10 +5666,15 @@ impl IslandView {
             ProgressStyle::Simple => self.tr("Simple"),
             ProgressStyle::Hearts => self.tr("Hearts"),
         };
-        idle_row = idle_row.child(
+        let mut idle_controls = div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0 * k));
+        idle_controls = idle_controls.child(
             div()
                 .id("music-progress-style")
-                .ml_auto()
                 .flex_shrink_1()
                 .min_w(px(0.0))
                 .flex()
@@ -5209,10 +5702,9 @@ impl IslandView {
         );
         // At the row's right end: on when highlighted, like the choices beside it.
         let sound = s.notification_sound;
-        idle_row = idle_row.child(
+        idle_controls = idle_controls.child(
             div()
                 .id("notif-sound")
-                .ml_auto()
                 .flex_none()
                 .flex()
                 .flex_row()
@@ -5238,7 +5730,23 @@ impl IslandView {
                     this.edit(window, cx, |s| s.notification_sound = !s.notification_sound);
                 })),
         );
-        let mut backdrops = div().flex().flex_row().gap(px(3.0 * k));
+        let idle_row = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0 * k))
+
+            .child(idle_chips)
+            .child(idle_controls);
+        let mut backdrops = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(3.0 * k))
+;
         for (id, label, b) in [
             ("bd-glass", self.tr("HyperGlass"), Backdrop::HyperGlass),
             ("bd-mica", self.tr("Mica"), Backdrop::Mica),
@@ -5254,7 +5762,14 @@ impl IslandView {
                 );
         }
         backdrops = backdrops
-            .child(div().w(px(6.0 * k)))
+            .items_center()
+            .child(
+                div()
+                    .h(px(14.0 * k))
+                    .w(px(1.0))
+                    .mx(px(2.0 * k))
+                    .bg(rgba(p.sep)),
+            )
             .child(self.chip_c(
                 "style-notch",
                 self.tr("Notch"),
@@ -5270,10 +5785,12 @@ impl IslandView {
                 |t, w, cx| t.edit(w, cx, |s| s.style = Style::Pill),
             ));
         let mut tabs_row = div()
+            .w_full()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(4.0 * k))
+
             .child(
                 div()
                     .text_size(px(11.0 * k))
@@ -5311,7 +5828,7 @@ impl IslandView {
         let page = div()
             .flex()
             .flex_col()
-            .gap(px(7.0 * k))
+            .gap(px(5.5 * k))
             .child(
                 div()
                     .flex()
@@ -5325,11 +5842,18 @@ impl IslandView {
             .child(tabs_row)
             .child(
                 div()
+                    .w_full()
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
                     .gap(px(6.0 * k))
+                    .px(px(6.0 * k))
+                    .py(px(3.0 * k))
+                    .rounded_md()
+                    .bg(rgba(p.chip_off_bg))
+                    .border_1()
+                    .border_color(rgba(p.sep))
                     .child(
                         div()
                             .flex()
@@ -6247,7 +6771,7 @@ impl IslandView {
                     div()
                         .text_size(px(10.5 * k))
                         .text_color(rgb(p.dim))
-                        .child(self.tr("Hold files here, then drag out or copy")),
+                        .child(self.tr("Hold files here, then drag out or click to paste")),
                 )
                 .into_any_element();
         }
@@ -6331,7 +6855,7 @@ impl IslandView {
                             .child(Self::icon("icons/upload.svg", 11.0 * k, accent))
                             .child(self.tr("Drag all"))
                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                win::shelf::start_drag(drag_paths.clone());
+                                win::shelf::begin_press(drag_paths.clone(), true);
                                 cx.stop_propagation();
                             }),
                     )
@@ -6395,7 +6919,7 @@ impl IslandView {
                 .items_center()
                 .gap(px(7.0 * k))
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                    win::shelf::start_drag(vec![drag_path.clone()]);
+                    win::shelf::begin_press(vec![drag_path.clone()], true);
                     cx.stop_propagation();
                 })
                 .child(
@@ -6852,8 +7376,14 @@ impl IslandView {
     }
 
     fn osd_content(&self, now: f64) -> AnyElement {
-        if let Some(OsdKind::LockKey { key, on }) = self.osd_kind {
-            return self.lock_key_osd_content(key, on).into_any_element();
+        match &self.osd_kind {
+            Some(OsdKind::LockKey { key, on }) => {
+                return self.lock_key_osd_content(*key, *on).into_any_element();
+            }
+            Some(OsdKind::Toggle { icon, label, state }) => {
+                return self.toggle_osd_content(icon, label, *state).into_any_element();
+            }
+            _ => {}
         }
         let k = self.layout.scale;
         let p = self.pal;
@@ -6912,6 +7442,44 @@ impl IslandView {
                     .child(label),
             )
             .into_any_element()
+    }
+
+    /// Generic toggle indicator pill (Audio/Mic/App mute, Deafen, Fn Lock).
+    fn toggle_osd_content(&self, icon_path: &'static str, label: &str, state: ToggleState) -> impl IntoElement {
+        let k = self.layout.scale;
+        let p = self.pal;
+        let (state_text, icon_col, state_col) = match state {
+            ToggleState::On => (self.tr("On"), p.text, self.accent()),
+            ToggleState::Off => (self.tr("Off"), p.dim, p.dim),
+            ToggleState::Muted => (self.tr("Muted"), 0xef4444, 0xef4444),
+            ToggleState::Unmuted => (self.tr("Unmuted"), p.text, self.accent()),
+            ToggleState::Toggled => (self.tr("Toggled"), p.text, self.accent()),
+        };
+        div()
+            .size_full()
+            .px(px(11.0 * k))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(9.0 * k))
+            .child(Self::icon(icon_path, 14.5 * k, icon_col))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_size(px(11.5 * k))
+                    .text_color(rgb(p.text))
+                    .child(label.to_string()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(11.5 * k))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(state_col))
+                    .child(state_text),
+            )
     }
 
     /// A toggle (not a level), so no slider bar: just the key's icon, its name, and on/off (#34).
@@ -7385,8 +7953,8 @@ impl Render for IslandView {
         let ear_px = if ear > 0.5 && rt == 0 { (ear * scale).round() as i32 } else { 0 };
 
         if let Some(h) = self.hwnd {
-            let max_w = (l.window.w * scale).round() as i32;
-            let max_h = (l.window.h * scale).round() as i32;
+            let max_w = ((l.window.w * scale).round() as i32).max(0);
+            let max_h = ((l.window.h * scale).round() as i32).max(0);
             let x0 = ((r.x * scale).round() as i32).clamp(0, max_w);
             let y0 = ((r.y * scale).round() as i32).clamp(0, max_h);
             let x1 = ((r.right() * scale).round() as i32).clamp(x0, max_w);
@@ -7413,6 +7981,7 @@ impl Render for IslandView {
         let blur_alpha = content_alpha * blur_v;
         let has_music_blur = p > 0.5
             && self.island.tab() == Tab::Music
+            && !self.show_mic_page()
             && blur_v > 0.45
             && self.current_row().is_some_and(|r| r.blur.is_some());
         let base_bg = fill(
@@ -7459,6 +8028,7 @@ impl Render for IslandView {
                         this.tuck.retarget(now, 0.0, Spring::OPEN);
                     }
                 }
+                this.island.pointer(now, true);
                 this.island.select_tab(Tab::Shelf);
                 this.island.reveal_and_open();
                 cx.notify();
