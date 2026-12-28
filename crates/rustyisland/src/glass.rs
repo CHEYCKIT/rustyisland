@@ -52,14 +52,14 @@ pub(crate) fn rim_edges(backdrop: Backdrop, style: Style) -> [f32; 4] {
 }
 
 /// Applies the optical look matching the chosen backdrop (`Solid` detaches glass separately).
-/// `HyperGlass` matches `rustyfiles` 1-to-1: `LookParams::DEFAULT` with specular rim edges
-/// (bottom-only on a flush top `Notch` so the notch-ear join stays seamless, all 4 edges on a floating `Pill`).
-pub fn apply_look(hwnd: isize, backdrop: Backdrop, style: Style) {
+/// `HyperGlass` matches `rustyfiles` 1-to-1: `custom` sliders (from `look.json`) or `LookParams::DEFAULT`,
+/// with bottom-only specular rim on a flush top `Notch` (so the notch-ear join stays seamless) and all 4 edges on `Pill`.
+pub fn apply_look(hwnd: isize, backdrop: Backdrop, style: Style, custom: Option<LookParams>) {
     if hwnd == 0 || backdrop == Backdrop::Solid {
         return;
     }
     let look = match backdrop {
-        Backdrop::HyperGlass => LookParams::DEFAULT,
+        Backdrop::HyperGlass => custom.unwrap_or(LookParams::DEFAULT),
         Backdrop::Acrylic => LookParams { frost: 75.0, tint: 58.0, refraction: 20.0, saturation: 50.0 },
         Backdrop::Mica => LookParams { frost: 95.0, tint: 82.0, refraction: 0.0, saturation: 55.0 },
         Backdrop::MicaAlt => LookParams { frost: 90.0, tint: 70.0, refraction: 0.0, saturation: 60.0 },
@@ -94,7 +94,7 @@ impl ShapeGlass {
     }
 
     /// Attaches the glass. False when it cannot even start (the reason is in `failure()`); the island then draws its plain fill.
-    pub fn start(&mut self, hwnd: isize, backdrop: Backdrop, style: Style, opts: GlassOptions) -> bool {
+    pub fn start(&mut self, hwnd: isize, backdrop: Backdrop, style: Style, opts: GlassOptions, custom: Option<LookParams>) -> bool {
         self.stop();
         if hwnd == 0 {
             self.failure = Some("the window has no handle".into());
@@ -111,7 +111,7 @@ impl ShapeGlass {
         self.hwnd = hwnd;
         self.last = Some(opts);
         self.last_dark = Some(opts.dark);
-        apply_look(hwnd, backdrop, style);
+        apply_look(hwnd, backdrop, style, custom);
         true
     }
 
@@ -130,9 +130,9 @@ impl ShapeGlass {
     }
 
     /// Changes optical parameters for an already-attached glass window without restarting capture.
-    pub fn set_look(&self, backdrop: Backdrop, style: Style) {
+    pub fn set_look(&self, backdrop: Backdrop, style: Style, custom: Option<LookParams>) {
         if self.hwnd != 0 {
-            apply_look(self.hwnd, backdrop, style);
+            apply_look(self.hwnd, backdrop, style, custom);
         }
     }
 

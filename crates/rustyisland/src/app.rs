@@ -28,6 +28,7 @@ use island_core::flip;
 use island_core::wash;
 use island_core::geometry::{self, Layout, RectF};
 use island_core::i18n::{Arg, Catalog};
+use island_core::look::{RustyLook, blend_over};
 use island_core::marquee::{self, Marquee};
 use island_core::media::{self, AppFilter, AutoPause};
 use island_core::motion::{Anim, Spring};
@@ -115,8 +116,51 @@ struct Pal {
     done: u32,
 }
 
-fn palette(dark: bool, rusty: bool) -> Pal {
+fn look_json_path() -> Option<PathBuf> {
+    if let Ok(base) = std::env::var("LOCALAPPDATA") {
+        let p = PathBuf::from(base).join("rustyfiles-addons").join("look.json");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let p = exe.parent()?.parent()?.parent()?.join("look.json");
+    p.is_file().then_some(p)
+}
+
+fn read_rusty_look() -> (Option<RustyLook>, Option<std::time::SystemTime>) {
+    let Some(path) = look_json_path() else {
+        return (None, None);
+    };
+    let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    let look = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| RustyLook::from_json(&s));
+    (look, mtime)
+}
+
+fn palette(dark: bool, rusty: bool, look: Option<&RustyLook>) -> Pal {
     if rusty {
+        if let Some(l) = look {
+            let base = if dark { 0x18181cu32 } else { 0xf3f3f3u32 };
+            return Pal {
+                text: l.text,
+                dim: l.text_secondary,
+                chip: blend_over(l.card, base),
+                card: l.card,
+                hover: l.hover,
+                ctl: l.selection,
+                track: if dark { 0xffffff24 } else { 0x00000024 },
+                prog: (l.accent << 8) | 0xf2,
+                search: l.hover,
+                sep: l.border,
+                chip_on_bg: (l.accent << 8) | 0xe6,
+                chip_on_text: l.accent_text,
+                chip_off_bg: l.hover,
+                toggle_border: (l.accent << 8) | 0x88,
+                done: l.accent,
+            };
+        }
         return if dark {
             Pal {
                 text: 0xf2f0ec,
@@ -350,14 +394,30 @@ fn timing(s: &Settings) -> Timing {
 }
 
 /// The island's fill over `rf-glass` (or opaque for `Solid` / before glass starts).
-fn fill(b: Backdrop, dark: bool, glass_running: bool, rusty: bool) -> Rgba {
+fn fill(b: Backdrop, dark: bool, glass_running: bool, rusty: bool, look: Option<&RustyLook>) -> Rgba {
     if b == Backdrop::Solid || !glass_running {
+        if rusty {
+            if let Some(l) = look {
+                if l.black {
+                    return rgba(0x000000ff);
+                }
+                let base = if dark { 0x1c1c1cu32 } else { 0xf3f3f3u32 };
+                return rgba((blend_over(l.window_bg, base) << 8) | 0xff);
+            }
+        }
         return match (dark, rusty) {
             (true, true) => rgba(0x08080aff),
             (false, true) => rgba(0xf2f0ecff),
             (true, false) => rgba(0x0b0b0eff),
             (false, false) => rgba(0xf5f5f8ff),
         };
+    }
+    if b == Backdrop::HyperGlass && rusty {
+        if let Some(g) = look.and_then(|l| l.glass) {
+            let (rgb, base_a) = if dark { (0x202020u32, 0x2eu32) } else { (0xf3f3f3u32, 0x33u32) };
+            let a = ((base_a as f32 * (g.surface / 50.0)).round().clamp(0.0, 255.0)) as u32;
+            return rgba((rgb << 8) | a);
+        }
     }
     match (b, dark) {
         // Exact veil opacity of rustyfiles' theme.rs::glass_washes(dark, 50).
@@ -682,6 +742,9 @@ struct IslandView {
     theme: Option<bool>,
     dark: bool,
     pal: Pal,
+    rusty_look: Option<RustyLook>,
+    rusty_look_mtime: Option<std::time::SystemTime>,
+    last_look_check: f64,
     owner_pid: Option<u32>,
     owner: Option<win::owner::OwnerWatch>,
     last_owner_check: f64,
@@ -988,6 +1051,7 @@ impl IslandView {
         let k = layout.scale as f64;
         let owner = Self::owner_for(owner_pid, &settings);
         let blur_init = if settings.music_blur { 1.0 } else { 0.0 };
+        let (rusty_look, rusty_look_mtime) = read_rusty_look();
         let mut this = IslandView {
             island,
             layout,
@@ -999,7 +1063,10 @@ impl IslandView {
             pending_place: None,
             theme,
             dark,
-            pal: palette(dark, settings.rusty_theme),
+            pal: palette(dark, settings.rusty_theme, rusty_look.as_ref()),
+            rusty_look,
+            rusty_look_mtime,
+            last_look_check: 0.0,
             owner_pid,
             owner,
             last_owner_check: 0.0,
@@ -1171,9 +1238,41 @@ impl IslandView {
         let dark = dark_now(window, self.theme);
         if dark != self.dark {
             self.dark = dark;
-            self.pal = palette(dark, self.settings.rusty_theme);
+            self.pal = palette(dark, self.settings.rusty_theme, self.rusty_look.as_ref());
             self.glass.set_dark(dark);
             changed = true;
+        }
+
+        // Follow live RustyFiles theme/accent/font edits in look.json while rusty_theme is active.
+        if self.settings.rusty_theme && now - self.last_look_check > 2.0 {
+            self.last_look_check = now;
+            if let Some(path) = look_json_path() {
+                let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                if mtime != self.rusty_look_mtime {
+                    self.rusty_look_mtime = mtime;
+                    let next = std::fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|s| RustyLook::from_json(&s));
+                    if next != self.rusty_look {
+                        let prev_mat = self.rusty_look.as_ref().and_then(|l| l.material);
+                        let next_mat = next.as_ref().and_then(|l| l.material);
+                        self.rusty_look = next;
+                        self.pal = palette(self.dark, true, self.rusty_look.as_ref());
+                        if next_mat != prev_mat {
+                            if let Some(m) = next_mat {
+                                self.settings.backdrop = m;
+                                save_settings(&self.settings);
+                                self.tx.send(Event::Settings(self.settings.clone()));
+                            }
+                        }
+                        self.apply_backdrop(window, cx);
+                        if self.glass.is_on() {
+                            self.glass.set_look(self.settings.backdrop, self.settings.style, self.active_glass_params());
+                        }
+                        changed = true;
+                    }
+                }
+            }
         }
 
         // Exit if rustyfiles exited (--quit-with or close_with_rustyfiles).
@@ -2062,8 +2161,24 @@ impl IslandView {
 
     // ------------------------------------------------------------------ geometry
 
+    fn active_glass_params(&self) -> Option<rf_glass::LookParams> {
+        if !self.settings.rusty_theme {
+            return None;
+        }
+        let g = self.rusty_look.as_ref().and_then(|l| l.glass)?;
+        Some(rf_glass::LookParams {
+            frost: g.frost,
+            tint: g.tint,
+            refraction: g.refraction,
+            saturation: g.saturation,
+        })
+    }
+
     fn active_font(&self) -> SharedString {
         if self.settings.rusty_theme {
+            if let Some(f) = self.rusty_look.as_ref().and_then(|l| l.font.as_deref()) {
+                return SharedString::from(f.to_string());
+            }
             self.rusty_font.clone()
         } else {
             self.ui_font.clone()
@@ -2072,6 +2187,9 @@ impl IslandView {
 
     fn accent(&self) -> u32 {
         if self.settings.rusty_theme {
+            if let Some(l) = self.rusty_look.as_ref() {
+                return l.accent;
+            }
             if self.dark { RUSTY_EMBER } else { RUSTY_EMBER_DARK }
         } else {
             ACCENT
@@ -2079,7 +2197,14 @@ impl IslandView {
     }
 
     fn badge_fg(&self) -> u32 {
-        if self.settings.rusty_theme { 0x050505 } else { BADGE_FG }
+        if self.settings.rusty_theme {
+            if let Some(l) = self.rusty_look.as_ref() {
+                return l.accent_text;
+            }
+            0x050505
+        } else {
+            BADGE_FG
+        }
     }
 
     fn live(&self, now: f64, strip: bool) -> Layout {
@@ -2250,13 +2375,20 @@ impl IslandView {
         if self.settings.rusty_theme != before.rusty_theme {
             if self.settings.rusty_theme {
                 register_rusty_font(cx);
+                let (look, mtime) = read_rusty_look();
+                self.rusty_look = look;
+                self.rusty_look_mtime = mtime;
             }
-            self.pal = palette(self.dark, self.settings.rusty_theme);
+            self.pal = palette(self.dark, self.settings.rusty_theme, self.rusty_look.as_ref());
+            self.apply_backdrop(window, cx);
+            if self.glass.is_on() {
+                self.glass.set_look(self.settings.backdrop, self.settings.style, self.active_glass_params());
+            }
         }
         if self.settings.backdrop != before.backdrop {
             self.apply_backdrop(window, cx);
         } else if self.settings.style != before.style && self.glass.is_on() {
-            self.glass.set_look(self.settings.backdrop, self.settings.style);
+            self.glass.set_look(self.settings.backdrop, self.settings.style, self.active_glass_params());
         }
         if self.settings.close_with_rustyfiles != before.close_with_rustyfiles {
             self.owner = Self::owner_for(self.owner_pid, &self.settings);
@@ -2285,6 +2417,14 @@ impl IslandView {
     fn edit(&mut self, window: &mut Window, cx: &mut Context<Self>, f: impl FnOnce(&mut Settings)) {
         let before = self.settings.clone();
         f(&mut self.settings);
+        if self.settings.rusty_theme && !before.rusty_theme {
+            let (look, mtime) = read_rusty_look();
+            self.rusty_look = look;
+            self.rusty_look_mtime = mtime;
+            if let Some(m) = self.rusty_look.as_ref().and_then(|l| l.material) {
+                self.settings.backdrop = m;
+            }
+        }
         self.settings = self.settings.clone().sanitized();
         save_settings(&self.settings);
         if self.settings.start_with_windows && !before.start_with_windows {
@@ -2323,7 +2463,7 @@ impl IslandView {
         if backdrop == Backdrop::Solid {
             self.glass.stop();
         } else if self.glass.is_on() {
-            self.glass.set_look(backdrop, self.settings.style);
+            self.glass.set_look(backdrop, self.settings.style, self.active_glass_params());
         } else if let Some(h) = self.hwnd {
             self.glass.clear_failure();
             let (rect, radius) = self.glass_rect();
@@ -2334,6 +2474,7 @@ impl IslandView {
                 backdrop,
                 self.settings.style,
                 glass::options(self.dark, rect, radius, ear),
+                self.active_glass_params(),
             ) {
                 self.watch_glass(window, cx);
             }
@@ -7032,7 +7173,13 @@ impl Render for IslandView {
             && self.island.tab() == Tab::Music
             && blur_v > 0.45
             && self.current_row().is_some_and(|r| r.blur.is_some());
-        let base_bg = fill(self.settings.backdrop, self.dark, self.glass.running(), self.settings.rusty_theme);
+        let base_bg = fill(
+            self.settings.backdrop,
+            self.dark,
+            self.glass.running(),
+            self.settings.rusty_theme,
+            self.rusty_look.as_ref(),
+        );
         let mut shape = div()
             .id("island")
             .absolute()

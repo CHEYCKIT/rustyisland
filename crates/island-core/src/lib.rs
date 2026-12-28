@@ -14,6 +14,7 @@ pub mod flip;
 pub mod geometry;
 pub mod icon;
 pub mod i18n;
+pub mod look;
 pub mod marquee;
 pub mod media;
 pub mod motion;
