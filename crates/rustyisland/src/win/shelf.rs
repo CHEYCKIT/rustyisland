@@ -66,14 +66,6 @@ pub fn open_file(path: &Path) {
     }
 }
 
-/// Reveals a file or folder inside Windows Explorer (`explorer.exe /select,"<path>"`).
-pub fn reveal_file(path: &Path) {
-    let arg = format!("/select,\"{}\"", path.display());
-    unsafe {
-        let _ = ShellExecuteW(None, w!("open"), w!("explorer.exe"), &HSTRING::from(arg), PCWSTR::null(), SW_SHOWNORMAL);
-    }
-}
-
 /// Copies one or more paths to the Windows clipboard as `CF_HDROP` so Ctrl+V pastes the real files.
 pub fn copy_files_to_clipboard(paths: &[PathBuf]) -> bool {
     if paths.is_empty() {

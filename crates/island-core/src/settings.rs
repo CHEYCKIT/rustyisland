@@ -102,6 +102,9 @@ impl<'de> Deserialize<'de> for Monitor {
     }
 }
 
+/// Maximum number of widgets shown simultaneously on the idle notch.
+pub const MAX_IDLE_WIDGETS: usize = 2;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum IdleNotch {
@@ -239,6 +242,8 @@ pub struct Settings {
     pub close_with_rustyfiles: bool,
     /// Fewer and shorter movements.
     pub reduce_motion: bool,
+    /// RustyIsland's own warm amber typography and text palette (magic wand button in Settings).
+    pub rusty_theme: bool,
 }
 
 impl Default for Settings {
@@ -276,6 +281,7 @@ impl Default for Settings {
             start_with_windows: false,
             close_with_rustyfiles: false,
             reduce_motion: false,
+            rusty_theme: false,
         }
     }
 }
@@ -299,19 +305,21 @@ impl Settings {
             seen.push(*w);
             new
         });
+        self.idle_widgets.truncate(MAX_IDLE_WIDGETS);
         if self.idle_widgets.is_empty() && self.idle_notch != IdleNotch::Empty {
             self.idle_widgets = vec![self.idle_notch];
         }
         self
     }
 
-    /// Turns an idle widget on or off (`Empty` clears them all). The legacy single choice follows the first one.
+    /// Turns an idle widget on or off (`Empty` clears them all). At most [`MAX_IDLE_WIDGETS`] may be active at once.
+    /// The legacy single choice follows the first one.
     pub fn toggle_idle_widget(&mut self, w: IdleNotch) {
         if w == IdleNotch::Empty {
             self.idle_widgets.clear();
         } else if let Some(i) = self.idle_widgets.iter().position(|x| *x == w) {
             self.idle_widgets.remove(i);
-        } else {
+        } else if self.idle_widgets.len() < MAX_IDLE_WIDGETS {
             self.idle_widgets.push(w);
         }
         self.idle_notch = self.idle_widgets.first().copied().unwrap_or(IdleNotch::Empty);
@@ -364,15 +372,29 @@ mod tests {
         assert_eq!(s.idle_widgets, vec![IdleNotch::Time]);
         let mut s = s;
         s.toggle_idle_widget(IdleNotch::Date);
+        assert_eq!(s.idle_widgets, vec![IdleNotch::Time, IdleNotch::Date]);
+        // A 3rd idle widget is blocked (MAX_IDLE_WIDGETS = 2)
         s.toggle_idle_widget(IdleNotch::Battery);
-        assert_eq!(s.idle_widgets, vec![IdleNotch::Time, IdleNotch::Date, IdleNotch::Battery]);
+        assert_eq!(s.idle_widgets, vec![IdleNotch::Time, IdleNotch::Date]);
         s.toggle_idle_widget(IdleNotch::Time);
         assert_eq!(s.idle_notch, IdleNotch::Date);
+        s.toggle_idle_widget(IdleNotch::Battery);
+        assert_eq!(s.idle_widgets, vec![IdleNotch::Date, IdleNotch::Battery]);
         let back = Settings::parse(&s.to_toml()).unwrap();
         assert_eq!(back.idle_widgets, vec![IdleNotch::Date, IdleNotch::Battery]);
+        // TOML with 3 widgets truncates down to 2
+        let capped = Settings::parse("idle_widgets = [\"time\", \"date\", \"battery\"]\n").unwrap();
+        assert_eq!(capped.idle_widgets, vec![IdleNotch::Time, IdleNotch::Date]);
         s.toggle_idle_widget(IdleNotch::Empty);
         assert!(s.idle_widgets.is_empty() && s.idle_notch == IdleNotch::Empty);
         assert!(Settings::parse(&s.to_toml()).unwrap().idle_widgets.is_empty());
+    }
+
+    #[test]
+    fn rusty_theme_defaults_off_and_round_trips() {
+        assert!(!Settings::default().rusty_theme);
+        let s = Settings { rusty_theme: true, ..Settings::default() };
+        assert!(Settings::parse(&s.to_toml()).unwrap().rusty_theme);
     }
 
     #[test]

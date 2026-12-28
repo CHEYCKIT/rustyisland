@@ -215,7 +215,7 @@ pub fn spawn(tx: Tx) {
     std::thread::spawn(move || {
         let mut last = unsafe { GetClipboardSequenceNumber() };
         loop {
-            std::thread::sleep(Duration::from_millis(250));
+            std::thread::sleep(Duration::from_millis(350));
             let now = unsafe { GetClipboardSequenceNumber() };
             if now == last {
                 continue;

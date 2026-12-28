@@ -53,7 +53,7 @@ pub fn spawn(tx: Tx) {
                     return;
                 }
             }
-            std::thread::sleep(Duration::from_millis(120));
+            std::thread::sleep(Duration::from_millis(160));
         }
     });
 }

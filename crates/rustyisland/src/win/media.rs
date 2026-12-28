@@ -146,7 +146,7 @@ fn read(mgr: &Manager, clock: &Instant, cache: &mut Cache, wake: &mpsc::Sender<C
         let (cover, blur, accent) = match cache.covers.get(&key) {
             Some((h, set)) if *h == thumb_hash => set.clone(),
             _ => {
-                if cache.covers.len() > 8 {
+                if cache.covers.len() > 3 {
                     cache.covers.clear();
                 }
                 let set = bytes.as_deref().map(image::decode_cover).unwrap_or((None, None, None));
@@ -262,8 +262,16 @@ pub fn spawn(tx: Tx) -> mpsc::Sender<Cmd> {
         let mut first = true;
         let mut fast_polls: u8 = 0;
         loop {
-            // Wake instantly on GSMTC push events or commands; poll every 180 ms right after a transport click as a safety net.
-            let timeout = if fast_polls > 0 { Duration::from_millis(180) } else { Duration::from_millis(1000) };
+            // Wake instantly on GSMTC push events or commands; poll fast right after a transport click,
+            // and back off to 2.5 s when nothing is playing to keep idle CPU low.
+            let any_active = last_rows.iter().any(|r| r.playing) || !cache.desktop_hwnds.is_empty();
+            let timeout = if fast_polls > 0 {
+                Duration::from_millis(180)
+            } else if any_active {
+                Duration::from_millis(1000)
+            } else {
+                Duration::from_millis(2500)
+            };
             let cmd = cmd_rx.recv_timeout(timeout);
             let mut force = first;
             let mut should_read = first;

@@ -5,7 +5,7 @@
 //! The engine reports from its own thread. The caller looks at [`ShapeGlass::poll`] every 50 ms while it starts and every 500 ms
 //! after, so a glass lost later (a removed graphics device) is noticed.
 
-use island_core::settings::Backdrop;
+use island_core::settings::{Backdrop, Style};
 use rf_glass::{GlassEffects, GlassOptions, GlassState, LookParams};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -20,6 +20,7 @@ pub enum Poll {
 pub struct ShapeGlass {
     hwnd: isize,
     running: bool,
+    freezable: bool,
     failure: Option<String>,
     last: Option<GlassOptions>,
     last_dark: Option<bool>,
@@ -40,7 +41,9 @@ pub fn options(dark: bool, rect: [f32; 4], radius: f32, ear: Option<[f32; 2]>) -
 }
 
 /// Applies the optical look matching the chosen backdrop (`Solid` detaches glass separately).
-pub fn apply_look(hwnd: isize, backdrop: Backdrop) {
+/// `HyperGlass` matches `rustyfiles` 1-to-1: `LookParams::DEFAULT` with specular rim edges
+/// (left/bottom/right on a flush top `Notch`, all 4 edges on a floating `Pill`).
+pub fn apply_look(hwnd: isize, backdrop: Backdrop, style: Style) {
     if hwnd == 0 || backdrop == Backdrop::Solid {
         return;
     }
@@ -51,12 +54,17 @@ pub fn apply_look(hwnd: isize, backdrop: Backdrop) {
         Backdrop::MicaAlt => LookParams { frost: 90.0, tint: 70.0, refraction: 0.0, saturation: 60.0 },
         Backdrop::Solid => LookParams::DEFAULT,
     };
+    let rim_edges = if backdrop == Backdrop::HyperGlass {
+        if style == Style::Notch { [1.0, 0.0, 1.0, 1.0] } else { [1.0; 4] }
+    } else {
+        [0.0; 4]
+    };
     rf_glass::set_look(look);
     rf_glass::set_effects(
         hwnd,
         GlassEffects {
             acrylic: if backdrop == Backdrop::Acrylic { 1.0 } else { 0.0 },
-            rim_edges: [0.0; 4],
+            rim_edges,
             ..Default::default()
         },
     );
@@ -80,7 +88,7 @@ impl ShapeGlass {
     }
 
     /// Attaches the glass. False when it cannot even start (the reason is in `failure()`); the island then draws its plain fill.
-    pub fn start(&mut self, hwnd: isize, backdrop: Backdrop, opts: GlassOptions) -> bool {
+    pub fn start(&mut self, hwnd: isize, backdrop: Backdrop, style: Style, opts: GlassOptions) -> bool {
         self.stop();
         if hwnd == 0 {
             self.failure = Some("the window has no handle".into());
@@ -97,14 +105,40 @@ impl ShapeGlass {
         self.hwnd = hwnd;
         self.last = Some(opts);
         self.last_dark = Some(opts.dark);
-        apply_look(hwnd, backdrop);
+        self.freezable = false;
+        apply_look(hwnd, backdrop, style);
+        // Enable idle freezing; caller toggles `set_freezable(true)` only when animations settle.
+        rf_glass::set_freeze_when_behind(true);
+        rf_glass::set_freezable(hwnd, false);
         true
     }
 
-    /// Changes optical parameters for an already-attached glass window without restarting capture.
-    pub fn set_look(&self, backdrop: Backdrop) {
+    /// Re-syncs the compositor visual after the window is unconcealed.
+    pub fn shown(&self) {
         if self.hwnd != 0 {
-            apply_look(self.hwnd, backdrop);
+            rf_glass::shown(self.hwnd);
+        }
+    }
+
+    /// Allows freezing live capture only while settled so glass never freezes mid-animation.
+    pub fn set_freezable(&mut self, on: bool) {
+        if self.hwnd != 0 && self.freezable != on {
+            self.freezable = on;
+            rf_glass::set_freezable(self.hwnd, on);
+        }
+    }
+
+    /// Wakes a frozen glass window on hover or state change so animations stay responsive.
+    pub fn wake(&self) {
+        if self.hwnd != 0 {
+            rf_glass::pointer_over(self.hwnd);
+        }
+    }
+
+    /// Changes optical parameters for an already-attached glass window without restarting capture.
+    pub fn set_look(&self, backdrop: Backdrop, style: Style) {
+        if self.hwnd != 0 {
+            apply_look(self.hwnd, backdrop, style);
         }
     }
 
@@ -129,6 +163,7 @@ impl ShapeGlass {
         }
         self.last = Some(opts);
         self.last_dark = Some(opts.dark);
+        rf_glass::pointer_over(self.hwnd);
         rf_glass::set_options(self.hwnd, opts);
     }
 
@@ -158,6 +193,7 @@ impl ShapeGlass {
         }
         self.hwnd = 0;
         self.running = false;
+        self.freezable = false;
         self.last = None;
         self.last_dark = None;
     }

@@ -97,7 +97,46 @@ struct Pal {
     done: u32,
 }
 
-fn palette(dark: bool) -> Pal {
+fn palette(dark: bool, rusty: bool) -> Pal {
+    if rusty {
+        return if dark {
+            Pal {
+                text: 0xffe7c2,
+                dim: 0xc89a64,
+                chip: 0x2b1b0e,
+                card: 0xffa31a18,
+                hover: 0xffa31a24,
+                ctl: 0xffa31a30,
+                track: 0xffa31a33,
+                prog: 0xffa31af2,
+                search: 0xffa31a1c,
+                sep: 0xffa31a38,
+                chip_on_bg: 0xffa31ae6,
+                chip_on_text: 0x1a0e04,
+                chip_off_bg: 0xffa31a1a,
+                toggle_border: 0xffa31a75,
+                done: ACCENT,
+            }
+        } else {
+            Pal {
+                text: 0x3b1f08,
+                dim: 0x8a5422,
+                chip: 0xf4e3cb,
+                card: 0xc26a0a14,
+                hover: 0xc26a0a1f,
+                ctl: 0xc26a0a28,
+                track: 0xc26a0a2b,
+                prog: 0xd97706e6,
+                search: 0xc26a0a17,
+                sep: 0xc26a0a30,
+                chip_on_bg: 0xd97706eb,
+                chip_on_text: 0xfff8ed,
+                chip_off_bg: 0xc26a0a14,
+                toggle_border: 0xd9770668,
+                done: 0xd97706,
+            }
+        };
+    }
     if dark {
         Pal {
             text: 0xf2f2f5,
@@ -302,8 +341,9 @@ fn fill(b: Backdrop, dark: bool, glass_running: bool) -> Rgba {
         };
     }
     match (b, dark) {
-        (Backdrop::HyperGlass, true) => rgba(0x0b0b0e59),
-        (Backdrop::HyperGlass, false) => rgba(0xffffff73),
+        // Exact veil opacity of rustyfiles' theme.rs::glass_washes(dark, 50).
+        (Backdrop::HyperGlass, true) => rgba(0x2020202e),
+        (Backdrop::HyperGlass, false) => rgba(0xf3f3f333),
         (Backdrop::Acrylic, true) => rgba(0x0b0b0e78),
         (Backdrop::Acrylic, false) => rgba(0xffffff8c),
         (Backdrop::Mica, true) => rgba(0x16161b99),
@@ -424,7 +464,7 @@ pub fn run() {
             cx.spawn(async move |cx| {
                 loop {
                     cx.background_executor()
-                        .timer(Duration::from_secs(2))
+                        .timer(Duration::from_secs(4))
                         .await;
                     cx.update(|app| reconcile(app, &shared_loop, theme, owner_pid, &wins_loop));
                 }
@@ -637,10 +677,14 @@ struct IslandView {
     animating: bool,
     last_clock_tick: f64,
     last_timer_tick: f64,
+    last_eq_tick: f64,
+    last_trim: f64,
+    startup_trimmed: bool,
     region: [i32; 7],
     ui_font: SharedString,
     display_font: SharedString,
     mono_font: SharedString,
+    rusty_font: SharedString,
     feed: Feed,
     history: History,
     clip_view: ClipView,
@@ -864,6 +908,11 @@ impl IslandView {
             &["Cascadia Mono", "JetBrains Mono", "Consolas", "Courier New"],
             ui_font.as_ref(),
         );
+        let rusty_font = pick_font(
+            &installed,
+            &["Bahnschrift", "Cascadia Code", "Consolas"],
+            ui_font.as_ref(),
+        );
         let sysinfo = win::sysinfo::read_now();
         let lock_keys = win::lockkeys::read_now();
         let catalog = load_catalog();
@@ -931,7 +980,7 @@ impl IslandView {
             pending_place: None,
             theme,
             dark,
-            pal: palette(dark),
+            pal: palette(dark, settings.rusty_theme),
             owner_pid,
             owner,
             last_owner_check: 0.0,
@@ -949,10 +998,14 @@ impl IslandView {
             animating: false,
             last_clock_tick: 0.0,
             last_timer_tick: 0.0,
+            last_eq_tick: 0.0,
+            last_trim: 0.0,
+            startup_trimmed: false,
             region: [i32::MIN; 7],
             ui_font,
             display_font,
             mono_font,
+            rusty_font,
             feed: Feed::new(50),
             history,
             clip_view: ClipView::All,
@@ -1098,7 +1151,7 @@ impl IslandView {
         let dark = dark_now(window, self.theme);
         if dark != self.dark {
             self.dark = dark;
-            self.pal = palette(dark);
+            self.pal = palette(dark, self.settings.rusty_theme);
             self.glass.set_dark(dark);
             changed = true;
         }
@@ -1129,10 +1182,21 @@ impl IslandView {
             }
         }
 
+        // Trim cold startup pages once after the window has settled.
+        if self.is_primary && !self.startup_trimmed && now >= 8.0 {
+            self.startup_trimmed = true;
+            self.last_trim = now;
+            cx.background_executor()
+                .spawn(async {
+                    win::window::trim_working_set();
+                })
+                .detach();
+        }
+
         // Another topmost window (an OSD, a tooltip, another app's overlay) can land above the island and stay
-        // there — nothing tells us it happened, so while the island is on screen re-assert topmost twice a second.
-        // Not while our own context menu is up: it must stay above the island.
-        if self.island.visible() && !self.menu_open && now - self.last_topmost > 0.5 {
+        // there — nothing tells us it happened, so while the island is on screen re-assert topmost every 2 s.
+        // Not while our own context menu is up or tucked into mini mode.
+        if self.island.visible() && !self.menu_open && !self.island.tucked() && now - self.last_topmost > 2.0 {
             self.last_topmost = now;
             if let Some(h) = self.hwnd {
                 win::window::force_topmost(h);
@@ -1152,15 +1216,17 @@ impl IslandView {
                 if let Some(h) = self.hwnd {
                     win::window::set_concealed(h, false);
                     win::window::force_topmost(h);
+                    self.glass.shown();
+                    self.glass.wake();
                     self.region = [i32::MIN; 7];
                     cx.notify();
                 }
             }
         }
 
-        // The stored shape is the only thing a click can land outside of (#23); re-assert it once a second
+        // The stored shape is the only thing a click can land outside of (#23); re-assert it every 5 s
         // while on screen in case anything else has touched the window's GDI region in the meantime.
-        if self.island.visible() && now - self.last_region > 1.0 {
+        if self.island.visible() && now - self.last_region > 5.0 {
             self.last_region = now;
             if let Some((h, key)) = self.region_target(now) {
                 self.region = key;
@@ -1246,8 +1312,20 @@ impl IslandView {
         let mode_before = self.island.mode();
         let vis_before = self.island.visible();
         let rev_before = self.island.revealed();
+        let was_inside = self.island.pointer_inside();
         self.island.pointer(now, inside || self.menu_open);
         self.island.tick(now);
+        if (inside && !was_inside) || mode_before != self.island.mode() {
+            self.glass.wake();
+        }
+        if mode_before == Mode::Open && self.island.mode() == Mode::Closed && self.is_primary && now - self.last_trim > 30.0 {
+            self.last_trim = now;
+            cx.background_executor()
+                .spawn(async {
+                    win::window::trim_working_set();
+                })
+                .detach();
+        }
         if !rev_before && self.island.revealed() && self.island.hidden_by_fullscreen() {
             if let Some(h) = self.hwnd {
                 win::window::force_topmost(h);
@@ -1256,6 +1334,19 @@ impl IslandView {
         changed |= mode_before != self.island.mode() || vis_before != self.island.visible();
         if self.searching && self.island.mode() != Mode::Open {
             self.end_search();
+        }
+
+        // Refresh the closed mini equalizer at ~20 FPS (not every vsync) and only when actually visible.
+        let eq_active = !self.settings.reduce_motion
+            && !self.island.tucked()
+            && (!self.island.hidden() || self.mini_flash_reveal(now))
+            && self.island.mode() == Mode::Closed
+            && !self.osd_active(now)
+            && self.music_mini_active(now)
+            && self.current_row().is_some_and(|r| r.playing);
+        if eq_active && now - self.last_eq_tick >= 0.05 {
+            self.last_eq_tick = now;
+            changed = true;
         }
 
         // Refresh the playback elapsed/remaining clock 4x/sec only while open on Music tab and playing.
@@ -1334,7 +1425,7 @@ impl IslandView {
             || self.osd_active(now)
             || self.open.value(now) > 0.005
             || self.peek.value(now) > 0.005;
-        Duration::from_millis(if busy { 8 } else { 32 })
+        Duration::from_millis(if busy { 8 } else { 64 })
     }
 
     fn drain(&mut self, now: f64, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -1486,7 +1577,7 @@ impl IslandView {
                         }
                         Some(2) => self.island.toggle_pin(now),
                         Some(3) => cx.quit(),
-                        Some(4) => self.island.set_tucked(true),
+                        Some(4) => self.island.toggle_tucked(),
                         _ => {}
                     }
                 }
@@ -1935,16 +2026,23 @@ impl IslandView {
 
     // ------------------------------------------------------------------ geometry
 
+    fn active_font(&self) -> SharedString {
+        if self.settings.rusty_theme {
+            self.rusty_font.clone()
+        } else {
+            self.ui_font.clone()
+        }
+    }
+
     fn live(&self, now: f64, strip: bool) -> Layout {
         let mut l = self.layout;
         if self.island.tucked() {
-            let k = l.scale;
-            let tw = (geometry::TUCKED_SIZE.0 * k).round();
-            let th = (geometry::TUCKED_SIZE.1 * k).round();
-            l.closed = RectF::new(((l.window.w - tw) / 2.0).round(), 0.0, tw, th);
+            // Collapse the closed/mini island to a subtle ministrip matching the wake area width;
+            // hovering still reveals and opens it, and right-clicking again restores the mini island (#45).
+            let w = geometry::wake_zone(&l);
+            l.closed = RectF::new(w.x - l.window.x, w.y - l.window.y, w.w, w.h);
             l.mini = l.closed;
-            l.osd = l.closed;
-            l.closed_radii = (0.0, th);
+            l.closed_radii = (0.0, w.h * 0.5);
             let h = (self.oh.value(now) as f32).clamp(32.0, l.open.h);
             l.open = RectF::new(l.open.x, l.open.y, l.open.w, h);
             return l;
@@ -2100,8 +2198,13 @@ impl IslandView {
                 Spring::new(14.0, 1.0),
             );
         }
+        if self.settings.rusty_theme != before.rusty_theme {
+            self.pal = palette(self.dark, self.settings.rusty_theme);
+        }
         if self.settings.backdrop != before.backdrop {
             self.apply_backdrop(window, cx);
+        } else if self.settings.style != before.style && self.glass.is_on() {
+            self.glass.set_look(self.settings.backdrop, self.settings.style);
         }
         if self.settings.close_with_rustyfiles != before.close_with_rustyfiles {
             self.owner = Self::owner_for(self.owner_pid, &self.settings);
@@ -2168,7 +2271,7 @@ impl IslandView {
         if backdrop == Backdrop::Solid {
             self.glass.stop();
         } else if self.glass.is_on() {
-            self.glass.set_look(backdrop);
+            self.glass.set_look(backdrop, self.settings.style);
         } else if let Some(h) = self.hwnd {
             self.glass.clear_failure();
             let (rect, radius) = self.glass_rect();
@@ -2177,6 +2280,7 @@ impl IslandView {
             if self.glass.start(
                 h.0 as isize,
                 backdrop,
+                self.settings.style,
                 glass::options(self.dark, rect, radius, ear),
             ) {
                 self.watch_glass(window, cx);
@@ -2295,7 +2399,11 @@ impl IslandView {
                 let x1 = f32::from(b.origin.x) + f32::from(b.size.width) - ear;
                 let y0 = f32::from(b.origin.y);
                 let y1 = y0 + f32::from(b.size.height);
-                let (t, u, e) = (top, bottom, ear);
+                let w = (x1 - x0).max(0.0);
+                let h = (y1 - y0).max(0.0);
+                let t = top.clamp(0.0, (w * 0.5).min(h * 0.5));
+                let u = bottom.clamp(0.0, (w * 0.5).min(h * 0.5));
+                let e = ear.clamp(0.0, (h - u).max(0.0).min(h * 0.45));
                 let at = |x: f32, y: f32| point(px(x), px(y));
                 let mut pb = PathBuilder::fill();
                 pb.move_to(at(x0 + t - e, y0));
@@ -3117,6 +3225,42 @@ impl IslandView {
                         .child(Self::icon(IconName::Palette.path(), 14.0 * k, pal_fg))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.edit(window, cx, |s| s.music_blur = !s.music_blur);
+                            cx.stop_propagation();
+                        })),
+                )
+            })
+            .when(self.island.tab() == Tab::Settings, |d| {
+                let rusty_on = self.settings.rusty_theme;
+                let bg = if rusty_on {
+                    (ACCENT << 8) | 0x38
+                } else {
+                    self.pal.chip_off_bg
+                };
+                let fg = if rusty_on { ACCENT } else { self.pal.dim };
+                let border = if rusty_on {
+                    (ACCENT << 8) | 0xa8
+                } else {
+                    0x00000000
+                };
+                d.child(
+                    div()
+                        .id("rusty-magic-btn")
+                        .absolute()
+                        .right(px(0.0))
+                        .top(px(0.0))
+                        .size(px(26.0 * k))
+                        .rounded(px(7.0 * k))
+                        .bg(rgba(bg))
+                        .border_1()
+                        .border_color(rgba(border))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba((ACCENT << 8) | 0x48)))
+                        .child(Self::icon("icons/wand-sparkles.svg", 14.0 * k, fg))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.edit(window, cx, |s| s.rusty_theme = !s.rusty_theme);
                             cx.stop_propagation();
                         })),
                 )
@@ -4614,15 +4758,20 @@ impl IslandView {
             ("idle-time", self.tr("Time"), IdleNotch::Time),
             ("idle-date", self.tr("Date"), IdleNotch::Date),
         ] {
-            idle_row = idle_row.child(self.chip_c(
-                id,
-                label,
-                if mode == IdleNotch::Empty { s.idle_widgets.is_empty() } else { s.idle_widgets.contains(&mode) },
-                cx,
-                move |t, w, cx| {
+            let selected = if mode == IdleNotch::Empty {
+                s.idle_widgets.is_empty()
+            } else {
+                s.idle_widgets.contains(&mode)
+            };
+            let capped = mode != IdleNotch::Empty
+                && !selected
+                && s.idle_widgets.len() >= island_core::settings::MAX_IDLE_WIDGETS;
+            let chip = self.chip_c(id, label, selected, cx, move |t, w, cx| {
+                if !capped {
                     t.edit(w, cx, |s| s.toggle_idle_widget(mode));
-                },
-            ));
+                }
+            });
+            idle_row = idle_row.child(div().when(capped, |d| d.opacity(0.4).cursor_default()).child(chip));
         }
         // In the gap between Idle chips and Sound: cycles through the Music progress-bar styles.
         let pstyle = s.progress_style;
@@ -5939,7 +6088,7 @@ impl IslandView {
         let items = vec![
             (1, self.tr("Settings").to_string()),
             (2, if pinned { self.tr("Unpin: let it close") } else { self.tr("Pin: keep it open") }.to_string()),
-            (4, self.tr("Mini mode").to_string()),
+            (4, if self.island.tucked() { self.tr("Show mini island") } else { self.tr("Hide mini island") }.to_string()),
             (0, String::new()),
             (3, self.tr("Exit").to_string()),
         ];
@@ -6702,15 +6851,14 @@ impl Render for IslandView {
         let osd_v = self.osd_anim.value(now) as f32;
         let blur_v = self.blur_anim.value(now).clamp(0.0, 1.0) as f32;
 
-        let eq_active = p < 0.05
-            && self.island.mode() == Mode::Closed
-            && !self.osd_active(now)
-            && self.music_mini_active(now)
-            && self.current_row().is_some_and(|r| r.playing);
         let seek_style = self.settings.progress_style;
         let music_open_playing = p > 0.5
             && self.island.tab() == Tab::Music
             && self.current_row().is_some_and(|r| r.playing);
+        if p < 0.01 || self.island.tab() != Tab::Music {
+            self.wash_img.borrow_mut().take();
+            self.flip_img.borrow_mut().take();
+        }
         let beat_on = music_open_playing && seek_style == ProgressStyle::Comet && !self.settings.reduce_motion;
         if beat_on {
             win::volume::keep_beat_alive();
@@ -6725,8 +6873,7 @@ impl Render for IslandView {
                 seek_style,
                 ProgressStyle::Wave | ProgressStyle::Pixels | ProgressStyle::Comet | ProgressStyle::Hearts
             );
-        self.animating = eq_active
-            || seek_anim
+        self.animating = seek_anim
             || self.beat_pulse > 0.005
             || !(self.open.done(now)
                 && self.peek.done(now)
@@ -6739,6 +6886,9 @@ impl Render for IslandView {
                 && self.osd_val.done(now));
         if self.animating {
             window.request_animation_frame();
+        }
+        if self.glass.is_on() {
+            self.glass.set_freezable(!self.animating);
         }
 
         let flash_shown = self.mini_flash_reveal(now)
@@ -6781,7 +6931,7 @@ impl Render for IslandView {
         let (top, bottom) = geometry::radii(&l, p, r);
         // The ears are drawn by us, outside the glass: over a translucent backdrop they get the same flat tint fill
         // instead of the glass's refraction, but the curve is part of the notch look on every backdrop.
-        let ear = if self.island.tucked() && p <= 0.5 {
+        let ear = if r.h <= 8.0 {
             0.0
         } else {
             geometry::notch_ear(self.settings.style, k, r)
@@ -6829,7 +6979,7 @@ impl Render for IslandView {
             .top(px(r.y))
             .w(px(r.w))
             .h(px(r.h))
-            .font_family(self.ui_font.clone())
+            .font_family(self.active_font())
             .rounded_tl(px(top))
             .rounded_tr(px(top))
             .rounded_bl(px(bottom))
@@ -6837,11 +6987,8 @@ impl Render for IslandView {
             .overflow_hidden()
             .text_size(px(12.5 * k))
             .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
-                if this.island.tucked() {
-                    this.island.set_tucked(false);
-                    cx.notify();
-                } else if this.island.mode() != Mode::Open {
-                    this.island.set_tucked(true);
+                if this.island.mode() != Mode::Open {
+                    this.island.toggle_tucked();
                     cx.notify();
                 } else {
                     this.context_menu(cx);
@@ -6862,11 +7009,6 @@ impl Render for IslandView {
                 this.add_shelf_paths(paths.paths().to_vec(), cx);
             }))
             .on_click(cx.listener(|this, _, window, cx| {
-                if this.island.tucked() {
-                    this.island.set_tucked(false);
-                    cx.notify();
-                    return;
-                }
                 if this.island.mode() == Mode::Peek {
                     if let Some(id) = this.feed.latest().map(|n| n.id) {
                         this.open_notif(id, window, cx);

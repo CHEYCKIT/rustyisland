@@ -439,3 +439,11 @@ pub fn popup_menu(items: Vec<(u32, String)>, done: impl FnOnce(Option<u32>) + Se
         done(chosen);
     });
 }
+
+/// Hints Windows to reclaim cold startup and idle pages from the process working set.
+pub fn trim_working_set() {
+    use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}

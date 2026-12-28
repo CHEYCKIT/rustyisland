@@ -198,7 +198,7 @@ pub fn spawn(tx: Tx) {
                         return;
                     }
                 }
-                std::thread::sleep(Duration::from_secs(2));
+                std::thread::sleep(Duration::from_secs(3));
             }
         });
 }

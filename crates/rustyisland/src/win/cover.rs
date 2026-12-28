@@ -99,7 +99,7 @@ pub fn spawn(tx: std::sync::mpsc::Sender<super::Event>, mon: std::sync::Arc<std:
                     return;
                 }
             }
-            std::thread::sleep(std::time::Duration::from_millis(350));
+            std::thread::sleep(std::time::Duration::from_millis(450));
         }
     });
 }

@@ -119,7 +119,8 @@ impl Island {
         self.tucked
     }
 
-    /// Tucks the island into a minimal edge sliver (`true`) or restores it (`false`) (#45).
+    /// Tucks the closed/mini island into a thin hover-to-reveal ministrip on right-click (#45),
+    /// or restores the normal mini island (`false`). Works even with `always_show` on or `hide_on_maximized` off.
     pub fn set_tucked(&mut self, on: bool) {
         if self.tucked == on {
             return;
@@ -128,7 +129,6 @@ impl Island {
         if on {
             self.mode = Mode::Closed;
             self.pinned = false;
-            self.revealed = false;
             self.hover_since = None;
             self.leave_since = None;
             self.peek_until = None;
@@ -193,9 +193,6 @@ impl Island {
         self.pointer_inside = inside;
         if inside {
             self.leave_since = None;
-            if self.tucked {
-                return;
-            }
             // Not over a full-screen program (#21): a game that steers its camera with the mouse sweeps the pointer over
             // the top edge all the time, and every sweep woke the island and took the game's focus. The user's switch
             // says "hide in full screen", so it stays hidden there: a notification still peeks, the pin still shows it.
@@ -220,12 +217,8 @@ impl Island {
         }
     }
 
-    /// A click on the closed or peeking island opens it at once. Clicking a tucked sliver restores it first.
+    /// A click on the closed or peeking island (or a tucked ministrip) opens it at once.
     pub fn click(&mut self, _now: f64) {
-        if self.tucked {
-            self.tucked = false;
-            return;
-        }
         if self.visible() && self.mode != Mode::Open {
             self.open();
         }
@@ -324,11 +317,7 @@ impl Island {
     }
 
     /// A new notification: peeks even while hidden (fullscreen or maximized); an open island just keeps showing (its list grows).
-    /// Tucked mode suppresses peeks so clicks near the top edge are never blocked (#45).
     pub fn notification(&mut self, now: f64) {
-        if self.tucked {
-            return;
-        }
         match self.mode {
             Mode::Closed | Mode::Peek => {
                 self.mode = Mode::Peek;
@@ -860,7 +849,7 @@ mod tests {
     }
 
     #[test]
-    fn tucked_mode_ignores_hover_and_peek_until_restored() {
+    fn tucked_mode_reveals_on_hover_and_returns_to_strip() {
         let mut i = island();
         i.click(0.0);
         assert_eq!(i.mode(), Mode::Open);
@@ -869,20 +858,27 @@ mod tests {
         assert!(i.tucked());
         assert_eq!(i.mode(), Mode::Closed);
 
+        // Hovering the ministrip still opens the island
         i.pointer(1.0, true);
-        i.tick(10.0);
-        assert_eq!(i.mode(), Mode::Closed, "hovering a tucked sliver never opens it");
-
-        i.notification(11.0);
-        assert_eq!(i.mode(), Mode::Closed, "notifications never peek over a tucked sliver");
-
-        // Clicking restores without immediately covering the window behind
-        i.click(12.0);
-        assert!(!i.tucked());
-        assert_eq!(i.mode(), Mode::Closed);
-
-        // Next click opens normally
-        i.click(13.0);
+        i.tick(2.0);
         assert_eq!(i.mode(), Mode::Open);
+        assert!(i.tucked(), "stays tucked until right-clicked back");
+
+        // Leaving closes smoothly back to the ministrip
+        i.pointer(3.0, false);
+        i.tick(4.0);
+        assert_eq!(i.mode(), Mode::Closed);
+        assert!(i.tucked());
+
+        // Notifications still peek and return to the ministrip
+        i.notification(5.0);
+        assert_eq!(i.mode(), Mode::Peek);
+        i.tick(11.0);
+        assert_eq!(i.mode(), Mode::Closed);
+        assert!(i.tucked());
+
+        // Restoring brings the full mini island back
+        i.set_tucked(false);
+        assert!(!i.tucked());
     }
 }
