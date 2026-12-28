@@ -27,6 +27,8 @@ pub struct Row {
     pub since: f64,
     /// The cover (full size, at most 256 px) and a soft blurred copy of it for the background wash.
     pub cover: Option<Arc<Raw>>,
+    /// Fingerprint of the thumbnail bytes (`0` when absent).
+    pub cover_hash: u64,
     pub blur: Option<Arc<Raw>>,
     /// Dominant luminous RGB (`0xRRGGBB`) extracted from the cover for tinting the seekbar.
     pub accent: Option<u32>,
@@ -83,6 +85,7 @@ struct Cache {
     icons: HashMap<String, Option<Arc<Raw>>>,
     watched: Vec<(Session, i64, i64, i64)>,
     desktop_hwnds: HashMap<String, windows::Win32::Foundation::HWND>,
+    pending_cover: HashMap<String, Instant>,
 }
 
 fn sync_watches(sessions: &[Session], watched: &mut Vec<(Session, i64, i64, i64)>, wake: &mpsc::Sender<Cmd>) {
@@ -125,6 +128,7 @@ fn sync_watches(sessions: &[Session], watched: &mut Vec<(Session, i64, i64, i64)
 fn read(mgr: &Manager, clock: &Instant, cache: &mut Cache, wake: &mpsc::Sender<Cmd>) -> Vec<Row> {
     let mut rows = Vec::new();
     let mut gsmtc_apps = Vec::new();
+    let mut active_cover_keys = Vec::new();
     let sessions: Vec<Session> = mgr.GetSessions().map(|l| l.into_iter().collect()).unwrap_or_default();
     sync_watches(&sessions, &mut cache.watched, wake);
     for s in sessions {
@@ -141,17 +145,24 @@ fn read(mgr: &Manager, clock: &Instant, cache: &mut Cache, wake: &mpsc::Sender<C
             }
         }
         let key = format!("{app}\u{1}{title}\u{1}{artist}");
+        active_cover_keys.push(key.clone());
         let bytes = props.as_ref().and_then(|p| p.Thumbnail().ok()).and_then(|t| image::read_stream(&t));
-        let thumb_hash = bytes.as_deref().map(hash_bytes).unwrap_or(0);
-        let (cover, blur, accent) = match cache.covers.get(&key) {
-            Some((h, set)) if *h == thumb_hash => set.clone(),
-            _ => {
-                if cache.covers.len() > 3 {
-                    cache.covers.clear();
+        let raw_hash = bytes.as_deref().map(hash_bytes).unwrap_or(0);
+        let (cover_hash, (cover, blur, accent)) = match cache.covers.get(&key) {
+            Some((h, set)) if *h == raw_hash => (*h, set.clone()),
+            // Never let a transient empty thumbnail read wipe an already-decoded cover for the same track.
+            Some((h, set)) if raw_hash == 0 && set.0.is_some() => (*h, set.clone()),
+            existing => {
+                let decoded = bytes.as_deref().map(image::decode_cover).unwrap_or((None, None, None));
+                if decoded.0.is_some() {
+                    cache.covers.insert(key.clone(), (raw_hash, decoded.clone()));
+                    (raw_hash, decoded)
+                } else if let Some((h, set)) = existing.filter(|(_, s)| s.0.is_some()) {
+                    (*h, set.clone())
+                } else {
+                    cache.covers.insert(key.clone(), (0, (None, None, None)));
+                    (0, (None, None, None))
                 }
-                let set = bytes.as_deref().map(image::decode_cover).unwrap_or((None, None, None));
-                cache.covers.insert(key.clone(), (thumb_hash, set.clone()));
-                set
             }
         };
         let icon = cache.icons.entry(app.clone()).or_insert_with(|| super::appicon::for_app(&app)).clone();
@@ -180,7 +191,10 @@ fn read(mgr: &Manager, clock: &Instant, cache: &mut Cache, wake: &mpsc::Sender<C
         if entry.0 != playing {
             *entry = (playing, now);
         }
-        rows.push(Row { app, title, artist, playing, position, duration, since: entry.1, cover, blur, accent, icon });
+        rows.push(Row { app, title, artist, playing, position, duration, since: entry.1, cover, cover_hash, blur, accent, icon });
+    }
+    if cache.covers.len() > 8 {
+        cache.covers.retain(|k, _| active_cover_keys.contains(k));
     }
     let detected = super::players::scan(&gsmtc_apps);
     cache.desktop_hwnds.clear();
@@ -201,6 +215,7 @@ fn read(mgr: &Manager, clock: &Instant, cache: &mut Cache, wake: &mpsc::Sender<C
             duration: 0.0,
             since: entry.1,
             cover: None,
+            cover_hash: 0,
             blur: None,
             accent: None,
             icon,
@@ -262,11 +277,13 @@ pub fn spawn(tx: Tx) -> mpsc::Sender<Cmd> {
         let mut first = true;
         let mut fast_polls: u8 = 0;
         loop {
-            // Wake instantly on GSMTC push events or commands; poll fast right after a transport click,
-            // and back off to 2.5 s when nothing is playing to keep idle CPU low.
+            // Wake instantly on GSMTC push events or commands; poll fast right after a transport click
+            // or while a GSMTC session is awaiting delayed cover art, and back off to 2.5 s when idle.
+            cache.pending_cover.retain(|_, t| t.elapsed() < Duration::from_secs(3));
+            let awaiting_cover = !cache.pending_cover.is_empty();
             let any_active = last_rows.iter().any(|r| r.playing) || !cache.desktop_hwnds.is_empty();
-            let timeout = if fast_polls > 0 {
-                Duration::from_millis(180)
+            let timeout = if fast_polls > 0 || awaiting_cover {
+                Duration::from_millis(150)
             } else if any_active {
                 Duration::from_millis(1000)
             } else {
@@ -362,6 +379,22 @@ pub fn spawn(tx: Tx) -> mpsc::Sender<Cmd> {
             }
             if super::MUSIC_ON.load(std::sync::atomic::Ordering::Relaxed) {
                 let rows = read(&mgr, &clock, &mut cache, &wake_tx);
+                // Track GSMTC sessions that switched track before their thumbnail was ready so we poll at 150 ms until art arrives.
+                cache.pending_cover.retain(|app, _| rows.iter().any(|r| &r.app == app && r.cover.is_none()));
+                for r in &rows {
+                    if cache.desktop_hwnds.contains_key(&r.app) {
+                        continue;
+                    }
+                    if r.cover.is_some() {
+                        cache.pending_cover.remove(&r.app);
+                    } else if last_rows
+                        .iter()
+                        .find(|p| p.app == r.app)
+                        .is_some_and(|p| p.title != r.title || p.artist != r.artist || p.cover.is_some())
+                    {
+                        cache.pending_cover.insert(r.app.clone(), Instant::now());
+                    }
+                }
                 let elapsed = last_sent.elapsed().as_secs_f64();
                 if force || rows_changed(&last_rows, &rows, elapsed) {
                     last_rows = rows.clone();
