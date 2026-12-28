@@ -119,8 +119,9 @@ impl Island {
         self.tucked
     }
 
-    /// Tucks the closed/mini island into a thin hover-to-reveal ministrip on right-click (#45),
-    /// or restores the normal mini island (`false`). Works even with `always_show` on or `hide_on_maximized` off.
+    /// Tucks the closed/mini island into a thin ministrip on right-click (#45), or restores the normal
+    /// mini island (`false`). Works even with `always_show` on or `hide_on_maximized` off; hover-to-open
+    /// is disabled while tucked until right-clicked back.
     pub fn set_tucked(&mut self, on: bool) {
         if self.tucked == on {
             return;
@@ -196,10 +197,10 @@ impl Island {
             // Not over a full-screen program (#21): a game that steers its camera with the mouse sweeps the pointer over
             // the top edge all the time, and every sweep woke the island and took the game's focus. The user's switch
             // says "hide in full screen", so it stays hidden there: a notification still peeks, the pin still shows it.
-            if self.hidden() && !self.hidden_by_fullscreen() {
+            if self.hidden() && !self.hidden_by_fullscreen() && !self.tucked {
                 self.revealed = true;
             }
-            if self.visible() && self.mode != Mode::Open && self.timing.open_on_hover {
+            if self.visible() && self.mode != Mode::Open && self.timing.open_on_hover && !self.tucked {
                 self.hover_since = Some(now);
                 self.tick(now);
             }
@@ -849,7 +850,7 @@ mod tests {
     }
 
     #[test]
-    fn tucked_mode_reveals_on_hover_and_returns_to_strip() {
+    fn tucked_mode_disables_hover_until_restored() {
         let mut i = island();
         i.click(0.0);
         assert_eq!(i.mode(), Mode::Open);
@@ -858,13 +859,15 @@ mod tests {
         assert!(i.tucked());
         assert_eq!(i.mode(), Mode::Closed);
 
-        // Hovering the ministrip still opens the island
+        // Hovering the ministrip does not open the island while tucked
         i.pointer(1.0, true);
         i.tick(2.0);
-        assert_eq!(i.mode(), Mode::Open);
+        assert_eq!(i.mode(), Mode::Closed);
         assert!(i.tucked(), "stays tucked until right-clicked back");
 
-        // Leaving closes smoothly back to the ministrip
+        // Clicking still opens, and leaving closes smoothly back to the ministrip
+        i.click(2.5);
+        assert_eq!(i.mode(), Mode::Open);
         i.pointer(3.0, false);
         i.tick(4.0);
         assert_eq!(i.mode(), Mode::Closed);
@@ -877,8 +880,11 @@ mod tests {
         assert_eq!(i.mode(), Mode::Closed);
         assert!(i.tucked());
 
-        // Restoring brings the full mini island back
+        // Restoring brings the full mini island and hover-to-open back
         i.set_tucked(false);
         assert!(!i.tucked());
+        i.pointer(12.0, true);
+        i.tick(13.0);
+        assert_eq!(i.mode(), Mode::Open);
     }
 }

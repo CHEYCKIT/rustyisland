@@ -673,6 +673,7 @@ struct IslandView {
     open: Anim,
     peek: Anim,
     mini: Anim,
+    tuck: Anim,
     oh: Anim,
     animating: bool,
     last_clock_tick: f64,
@@ -991,6 +992,7 @@ impl IslandView {
             open: Anim::new(0.0, Spring::CLOSE),
             peek: Anim::new(0.0, Spring::SNAP),
             mini: Anim::new(0.0, Spring::SNAP),
+            tuck: Anim::new(0.0, Spring::CLOSE),
             oh: Anim::new(
                 geometry::open_height(Tab::Music, 1) as f64 * k,
                 Spring::OPEN,
@@ -1382,6 +1384,15 @@ impl IslandView {
             self.mini.retarget(now, mini_to, Spring::SNAP);
             changed = true;
         }
+        let tuck_to = if self.island.tucked() { 1.0 } else { 0.0 };
+        if self.tuck.target() != tuck_to {
+            self.tuck.retarget(
+                now,
+                tuck_to,
+                if tuck_to > 0.5 { Spring::CLOSE } else { Spring::OPEN },
+            );
+            changed = true;
+        }
         let osd_to = if self.osd_active(now) { 1.0 } else { 0.0 };
         if self.osd_anim.target() != osd_to {
             self.osd_anim.retarget(now, osd_to, Spring::SNAP);
@@ -1577,7 +1588,11 @@ impl IslandView {
                         }
                         Some(2) => self.island.toggle_pin(now),
                         Some(3) => cx.quit(),
-                        Some(4) => self.island.toggle_tucked(),
+                        Some(4) => {
+                            self.island.toggle_tucked();
+                            let to = if self.island.tucked() { 1.0 } else { 0.0 };
+                            self.tuck.retarget(now, to, if to > 0.5 { Spring::CLOSE } else { Spring::OPEN });
+                        }
                         _ => {}
                     }
                 }
@@ -1968,6 +1983,9 @@ impl IslandView {
             return;
         }
         self.island.set_tucked(false);
+        if self.tuck.target() != 0.0 {
+            self.tuck.retarget(self.now(), 0.0, Spring::OPEN);
+        }
         self.island.select_tab(Tab::Shelf);
         self.island.reveal_and_open();
         self.tx.send(Event::ShelfAdd(paths));
@@ -2036,17 +2054,6 @@ impl IslandView {
 
     fn live(&self, now: f64, strip: bool) -> Layout {
         let mut l = self.layout;
-        if self.island.tucked() {
-            // Collapse the closed/mini island to a subtle ministrip matching the wake area width;
-            // hovering still reveals and opens it, and right-clicking again restores the mini island (#45).
-            let w = geometry::wake_zone(&l);
-            l.closed = RectF::new(w.x - l.window.x, w.y - l.window.y, w.w, w.h);
-            l.mini = l.closed;
-            l.closed_radii = (0.0, w.h * 0.5);
-            let h = (self.oh.value(now) as f32).clamp(32.0, l.open.h);
-            l.open = RectF::new(l.open.x, l.open.y, l.open.w, h);
-            return l;
-        }
         if strip && self.island.hidden() {
             // While hidden, closed/mini collapse to the thin top wake strip so reveal and hide animate smoothly out of y = 0.
             let w = geometry::wake_zone(&l);
@@ -2071,6 +2078,18 @@ impl IslandView {
         let osd_v = self.osd_anim.value(now).clamp(0.0, 1.0) as f32;
         if osd_v > 0.001 {
             l.closed = RectF::lerp(l.closed, l.osd, osd_v);
+        }
+        let tuck_raw = self.tuck.value(now) as f32;
+        let tuck_v = tuck_raw.clamp(0.0, 1.0);
+        if tuck_raw.abs() > 0.001 {
+            // Smoothly morph the closed/mini island to/from a ministrip matching the wake area width (#45).
+            let w = geometry::wake_zone(&l);
+            let tucked = RectF::new(w.x - l.window.x, w.y - l.window.y, w.w, w.h);
+            let tuck_shape = tuck_raw.clamp(-0.12, 1.0);
+            l.closed = RectF::lerp(l.closed, tucked, tuck_shape);
+            l.mini = RectF::lerp(l.mini, tucked, tuck_v);
+            let (ct, cb) = l.closed_radii;
+            l.closed_radii = (ct * (1.0 - tuck_v), cb + (w.h * 0.5 - cb) * tuck_v);
         }
         let h = (self.oh.value(now) as f32).clamp(32.0, l.open.h);
         l.open = RectF::new(l.open.x, l.open.y, l.open.w, h);
@@ -6848,6 +6867,7 @@ impl Render for IslandView {
         let p = self.open.value(now) as f32;
         let peek_v = self.peek.value(now) as f32;
         let mini_v = self.mini.value(now) as f32;
+        let tuck_v = self.tuck.value(now).clamp(0.0, 1.0) as f32;
         let osd_v = self.osd_anim.value(now) as f32;
         let blur_v = self.blur_anim.value(now).clamp(0.0, 1.0) as f32;
 
@@ -6878,6 +6898,7 @@ impl Render for IslandView {
             || !(self.open.done(now)
                 && self.peek.done(now)
                 && self.mini.done(now)
+                && self.tuck.done(now)
                 && self.oh.done(now)
                 && self.play_anim.done(now)
                 && self.blur_anim.done(now)
@@ -6886,9 +6907,6 @@ impl Render for IslandView {
                 && self.osd_val.done(now));
         if self.animating {
             window.request_animation_frame();
-        }
-        if self.glass.is_on() {
-            self.glass.set_freezable(!self.animating);
         }
 
         let flash_shown = self.mini_flash_reveal(now)
@@ -6989,6 +7007,12 @@ impl Render for IslandView {
             .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
                 if this.island.mode() != Mode::Open {
                     this.island.toggle_tucked();
+                    let to = if this.island.tucked() { 1.0 } else { 0.0 };
+                    this.tuck.retarget(
+                        this.now(),
+                        to,
+                        if to > 0.5 { Spring::CLOSE } else { Spring::OPEN },
+                    );
                     cx.notify();
                 } else {
                     this.context_menu(cx);
@@ -6999,6 +7023,9 @@ impl Render for IslandView {
                 this.drag_hover_until = now + 0.35;
                 if this.island.tucked() {
                     this.island.set_tucked(false);
+                    if this.tuck.target() != 0.0 {
+                        this.tuck.retarget(now, 0.0, Spring::OPEN);
+                    }
                 }
                 this.island.select_tab(Tab::Shelf);
                 this.island.reveal_and_open();
@@ -7057,8 +7084,22 @@ impl Render for IslandView {
                     .opacity(osd_alpha)
                     .child(self.osd_content(now)),
             );
+        } else if tuck_v >= 0.5 {
+            let dot = self.current_row().is_some_and(|r| r.playing);
+            let dot_alpha = ((tuck_v - 0.5) * 2.0).clamp(0.0, 1.0);
+            shape = shape.child(
+                div()
+                    .size_full()
+                    .opacity(dot_alpha)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(dot, |d| {
+                        d.child(div().size(px(3.0 * k)).rounded_full().bg(rgb(ACCENT)))
+                    }),
+            );
         } else if mini_v > 0.5 && (!self.island.hidden() || self.island.hidden_soft()) {
-            let mini_alpha = ((mini_v - 0.45) / 0.45).clamp(0.0, 1.0);
+            let mini_alpha = ((mini_v - 0.45) / 0.45).clamp(0.0, 1.0) * (1.0 - tuck_v * 2.0).clamp(0.0, 1.0);
             let content = if now < self.timer_done_until {
                 self.timer_done_content(cx).into_any_element()
             } else if self.music_mini_active(now) {
@@ -7072,24 +7113,12 @@ impl Render for IslandView {
                 div().into_any_element()
             };
             shape = shape.child(div().size_full().opacity(mini_alpha).child(content));
-        } else if self.island.tucked() {
-            let dot = self.current_row().is_some_and(|r| r.playing);
-            shape = shape.child(
-                div()
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(dot, |d| {
-                        d.child(div().size(px(3.0 * k)).rounded_full().bg(rgb(ACCENT)))
-                    }),
-            );
         } else if !self.island.hidden() {
             if let Some(idle) = self.idle_content() {
                 shape = shape.child(
                     div()
                         .size_full()
-                        .opacity((1.0 - p).clamp(0.0, 1.0))
+                        .opacity((1.0 - p).clamp(0.0, 1.0) * (1.0 - tuck_v * 2.0).clamp(0.0, 1.0))
                         .child(idle),
                 );
             }

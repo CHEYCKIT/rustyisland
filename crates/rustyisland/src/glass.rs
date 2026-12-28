@@ -20,7 +20,6 @@ pub enum Poll {
 pub struct ShapeGlass {
     hwnd: isize,
     running: bool,
-    freezable: bool,
     failure: Option<String>,
     last: Option<GlassOptions>,
     last_dark: Option<bool>,
@@ -40,9 +39,21 @@ pub fn options(dark: bool, rect: [f32; 4], radius: f32, ear: Option<[f32; 2]>) -
     }
 }
 
+/// Pure helper returning per-edge specular rim intensities `[left, top, right, bottom]`.
+/// `HyperGlass` on a flush top `Notch` uses the bottom rim only: left/right rims stay `0.0` so
+/// `rf-glass` never draws a specular highlight, inner dark line, or refraction pinch straight down
+/// the vertical join `p.x = ±h.x` between the notch body and its concave ears.
+pub(crate) fn rim_edges(backdrop: Backdrop, style: Style) -> [f32; 4] {
+    if backdrop == Backdrop::HyperGlass {
+        if style == Style::Notch { [0.0, 0.0, 0.0, 1.0] } else { [1.0; 4] }
+    } else {
+        [0.0; 4]
+    }
+}
+
 /// Applies the optical look matching the chosen backdrop (`Solid` detaches glass separately).
 /// `HyperGlass` matches `rustyfiles` 1-to-1: `LookParams::DEFAULT` with specular rim edges
-/// (left/bottom/right on a flush top `Notch`, all 4 edges on a floating `Pill`).
+/// (bottom-only on a flush top `Notch` so the notch-ear join stays seamless, all 4 edges on a floating `Pill`).
 pub fn apply_look(hwnd: isize, backdrop: Backdrop, style: Style) {
     if hwnd == 0 || backdrop == Backdrop::Solid {
         return;
@@ -54,17 +65,12 @@ pub fn apply_look(hwnd: isize, backdrop: Backdrop, style: Style) {
         Backdrop::MicaAlt => LookParams { frost: 90.0, tint: 70.0, refraction: 0.0, saturation: 60.0 },
         Backdrop::Solid => LookParams::DEFAULT,
     };
-    let rim_edges = if backdrop == Backdrop::HyperGlass {
-        if style == Style::Notch { [1.0, 0.0, 1.0, 1.0] } else { [1.0; 4] }
-    } else {
-        [0.0; 4]
-    };
     rf_glass::set_look(look);
     rf_glass::set_effects(
         hwnd,
         GlassEffects {
             acrylic: if backdrop == Backdrop::Acrylic { 1.0 } else { 0.0 },
-            rim_edges,
+            rim_edges: rim_edges(backdrop, style),
             ..Default::default()
         },
     );
@@ -105,11 +111,7 @@ impl ShapeGlass {
         self.hwnd = hwnd;
         self.last = Some(opts);
         self.last_dark = Some(opts.dark);
-        self.freezable = false;
         apply_look(hwnd, backdrop, style);
-        // Enable idle freezing; caller toggles `set_freezable(true)` only when animations settle.
-        rf_glass::set_freeze_when_behind(true);
-        rf_glass::set_freezable(hwnd, false);
         true
     }
 
@@ -120,15 +122,7 @@ impl ShapeGlass {
         }
     }
 
-    /// Allows freezing live capture only while settled so glass never freezes mid-animation.
-    pub fn set_freezable(&mut self, on: bool) {
-        if self.hwnd != 0 && self.freezable != on {
-            self.freezable = on;
-            rf_glass::set_freezable(self.hwnd, on);
-        }
-    }
-
-    /// Wakes a frozen glass window on hover or state change so animations stay responsive.
+    /// Wakes the glass engine on hover or state change so transitions stay responsive.
     pub fn wake(&self) {
         if self.hwnd != 0 {
             rf_glass::pointer_over(self.hwnd);
@@ -193,7 +187,6 @@ impl ShapeGlass {
         }
         self.hwnd = 0;
         self.running = false;
-        self.freezable = false;
         self.last = None;
         self.last_dark = None;
     }
@@ -202,5 +195,21 @@ impl ShapeGlass {
 impl Drop for ShapeGlass {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rim_edges_avoid_notch_ear_seam() {
+        assert_eq!(rim_edges(Backdrop::HyperGlass, Style::Notch), [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(rim_edges(Backdrop::HyperGlass, Style::Pill), [1.0; 4]);
+        for backdrop in [Backdrop::Acrylic, Backdrop::Mica, Backdrop::MicaAlt, Backdrop::Solid] {
+            for style in [Style::Notch, Style::Pill] {
+                assert_eq!(rim_edges(backdrop, style), [0.0; 4]);
+            }
+        }
     }
 }
