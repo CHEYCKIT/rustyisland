@@ -93,15 +93,36 @@ impl Feed {
     }
 }
 
-/// "now", "3 min", "2 h", "yesterday", "5 d": how long ago, for a row's right edge.
-pub fn ago(now: u64, at: u64) -> String {
+/// The age bucket for an already-received notification or clipboard entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelativeAge {
+    Now,
+    Minutes(u64),
+    Hours(u64),
+    Yesterday,
+    Days(u64),
+}
+
+/// Keep the existing time thresholds separate from their localized presentation.
+pub fn relative_age(now: u64, at: u64) -> RelativeAge {
     let s = now.saturating_sub(at);
     match s {
-        0..=44 => "now".into(),
-        45..=3599 => format!("{} min", (s + 30) / 60),
-        3600..=86_399 => format!("{} h", s / 3600),
-        86_400..=172_799 => "yesterday".into(),
-        _ => format!("{} d", s / 86_400),
+        0..=44 => RelativeAge::Now,
+        45..=3599 => RelativeAge::Minutes((s + 30) / 60),
+        3600..=86_399 => RelativeAge::Hours(s / 3600),
+        86_400..=172_799 => RelativeAge::Yesterday,
+        _ => RelativeAge::Days(s / 86_400),
+    }
+}
+
+/// The original English representation, retained for callers that do not have a catalog.
+pub fn ago(now: u64, at: u64) -> String {
+    match relative_age(now, at) {
+        RelativeAge::Now => "now".into(),
+        RelativeAge::Minutes(n) => format!("{n} min"),
+        RelativeAge::Hours(n) => format!("{n} h"),
+        RelativeAge::Yesterday => "yesterday".into(),
+        RelativeAge::Days(n) => format!("{n} d"),
     }
 }
 
@@ -160,6 +181,19 @@ mod tests {
         assert!(!f.remove(1));
         f.clear();
         assert!(f.is_empty());
+    }
+
+    #[test]
+    fn age_buckets_keep_existing_thresholds_and_future_clamp() {
+        assert_eq!(relative_age(0, 1), RelativeAge::Now);
+        assert_eq!(relative_age(44, 0), RelativeAge::Now);
+        assert_eq!(relative_age(45, 0), RelativeAge::Minutes(1));
+        assert_eq!(relative_age(3599, 0), RelativeAge::Minutes(60));
+        assert_eq!(relative_age(3600, 0), RelativeAge::Hours(1));
+        assert_eq!(relative_age(86399, 0), RelativeAge::Hours(23));
+        assert_eq!(relative_age(86400, 0), RelativeAge::Yesterday);
+        assert_eq!(relative_age(172799, 0), RelativeAge::Yesterday);
+        assert_eq!(relative_age(172800, 0), RelativeAge::Days(2));
     }
 
     #[test]

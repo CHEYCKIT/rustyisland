@@ -2,6 +2,8 @@
 
 #[cfg(windows)]
 mod app;
+#[cfg(any(windows, test))]
+mod time_labels;
 #[cfg(windows)]
 mod glass;
 #[cfg(windows)]

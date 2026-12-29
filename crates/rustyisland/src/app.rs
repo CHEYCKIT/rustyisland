@@ -32,7 +32,7 @@ use island_core::look::{RustyLook, blend_over};
 use island_core::marquee::{self, Marquee};
 use island_core::media::{self, AppFilter, AutoPause};
 use island_core::motion::{Anim, Spring};
-use island_core::notifications::{Feed, Notif, ago, is_own, own_id};
+use island_core::notifications::{Feed, Notif, is_own, own_id};
 use island_core::settings::{Backdrop, ClipLayout, FilterMode, IdleNotch, Monitor, ProgressStyle, Settings, Style, TimerView};
 use island_core::shelf::{self, Shelf};
 use island_core::waveform::{self, BeatDetector};
@@ -4945,7 +4945,7 @@ impl IslandView {
                         div()
                             .text_size(px(10.5 * k))
                             .text_color(rgb(p.dim))
-                            .child(ago(now, n.at)),
+                            .child(crate::time_labels::ago(&self.catalog, now, n.at)),
                     )
                     .child(
                         div()
@@ -5152,8 +5152,8 @@ impl IslandView {
                             .text_size(px(8.5 * k))
                             .text_color(rgb(p.dim))
                             .child(match dims {
-                                Some(d) => format!("{d} · {}", ago(now, e.at)),
-                                None => ago(now, e.at),
+                                Some(d) => format!("{d} · {}", crate::time_labels::ago(&self.catalog, now, e.at)),
+                                None => crate::time_labels::ago(&self.catalog, now, e.at),
                             }),
                     )
                     .child(
@@ -5384,7 +5384,7 @@ impl IslandView {
                                 div()
                                     .text_size(px(10.5 * k))
                                     .text_color(rgb(p.dim))
-                                    .child(ago(now, e.at)),
+                                    .child(crate::time_labels::ago(&self.catalog, now, e.at)),
                             ),
                     )
                     .into_any_element()
@@ -7278,7 +7278,7 @@ impl IslandView {
                 let on = self.timer.selected_secs() == secs;
                 presets = presets.child(self.chip_c(
                     ("tp", secs as usize),
-                    format!("{}m", secs / 60),
+                    crate::time_labels::preset(&self.catalog, secs),
                     on,
                     cx,
                     move |t, _, cx| {
@@ -7440,7 +7440,7 @@ impl IslandView {
             let mut presets = div().flex().flex_row().items_center().gap(px(4.0 * k));
             for secs in FOCUS_PRESETS_SECS {
                 let on = self.focus_timer.selected_secs() == secs;
-                presets = presets.child(self.chip_c(("fp", secs as usize), format!("{}m", secs / 60), on, cx, move |t, _, cx| {
+                presets = presets.child(self.chip_c(("fp", secs as usize), crate::time_labels::preset(&self.catalog, secs), on, cx, move |t, _, cx| {
                     t.focus_timer.set_preset(secs);
                     t.timer_done_until = 0.0;
                     cx.notify();
@@ -7706,13 +7706,7 @@ impl IslandView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let k = self.layout.scale;
-        let badge = if ev.in_progress {
-            "now".to_string()
-        } else if ev.minutes_until >= 60 {
-            format!("in {}h", ev.minutes_until / 60)
-        } else {
-            format!("in {}m", ev.minutes_until)
-        };
+        let badge = crate::time_labels::upcoming(&self.catalog, ev.in_progress, ev.minutes_until);
         div()
             .size_full()
             .px(px(9.0 * k))
