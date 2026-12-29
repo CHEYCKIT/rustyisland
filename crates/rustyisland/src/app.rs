@@ -856,6 +856,8 @@ struct IslandView {
     shelf: Shelf,
     shelf_icons: HashMap<PathBuf, Arc<win::image::Raw>>,
     drag_hover_until: f64,
+    shelf_press: Option<win::shelf::PressState>,
+    shelf_copied_until: f64,
     pin_hover: bool,
     seek_hover: Option<f32>,
     /// Briefly show the mini bar when the song changes.
@@ -1188,6 +1190,8 @@ impl IslandView {
             shelf: Shelf::new(),
             shelf_icons: HashMap::new(),
             drag_hover_until: 0.0,
+            shelf_press: None,
+            shelf_copied_until: 0.0,
             pin_hover: false,
             seek_hover: None,
             mini_flash: 0.0,
@@ -1489,7 +1493,13 @@ impl IslandView {
         let vis_before = self.island.visible();
         let rev_before = self.island.revealed();
         let was_inside = self.island.pointer_inside();
-        self.island.pointer(now, inside || self.menu_open);
+        changed |= self.tick_shelf_press(now);
+        if self.shelf_copied_until > 0.0 && now >= self.shelf_copied_until {
+            self.shelf_copied_until = 0.0;
+            changed = true;
+        }
+        let shelf_busy = self.shelf_press.is_some() || win::shelf::is_dragging();
+        self.island.pointer(now, inside || self.menu_open || shelf_busy);
         self.island.tick(now);
         if (inside && !was_inside) || mode_before != self.island.mode() {
             self.glass.wake();
@@ -1614,6 +1624,7 @@ impl IslandView {
             || near_top
             || self.drag_seek.is_some()
             || self.drag_vol.is_some()
+            || shelf_busy
             || self.osd_active(now)
             || self.open.value(now) > 0.005
             || self.peek.value(now) > 0.005;
@@ -2379,6 +2390,55 @@ impl IslandView {
         self.island.reveal_and_open();
         self.tx.send(Event::ShelfAdd(paths));
         cx.notify();
+    }
+
+    fn begin_shelf_press(&mut self, paths: Vec<PathBuf>, paste_on_click: bool) {
+        if win::shelf::is_dragging() {
+            return;
+        }
+        let valid: Vec<PathBuf> = paths.into_iter().filter(|p| p.exists()).collect();
+        if valid.is_empty() {
+            return;
+        }
+        if let Some(start) = win::window::cursor() {
+            self.shelf_press = Some(win::shelf::PressState { paths: valid, start, paste_on_click });
+        }
+    }
+
+    fn tick_shelf_press(&mut self, now: f64) -> bool {
+        let Some(press) = &self.shelf_press else {
+            return false;
+        };
+        if win::shelf::is_dragging() {
+            self.shelf_press = None;
+            return false;
+        }
+        if win::shelf::lmb_down() {
+            if let Some((cx_pos, cy_pos)) = win::window::cursor() {
+                if (cx_pos - press.start.0).abs() >= 6 || (cy_pos - press.start.1).abs() >= 6 {
+                    let press = self.shelf_press.take().unwrap();
+                    if let Some(hwnd) = self.hwnd {
+                        win::shelf::request_drag(hwnd, press.paths);
+                    }
+                }
+            }
+            return false;
+        }
+        // Released before crossing the 6 px drag threshold -> click-to-paste.
+        let press = self.shelf_press.take().unwrap();
+        if press.paste_on_click {
+            let hwnd_val = self.hwnd.map(|h| h.0 as isize);
+            let paths = press.paths;
+            let _ = std::thread::Builder::new().name("ri-shelf-paste".into()).spawn(move || {
+                let hwnd = hwnd_val.map(|v| HWND(v as *mut _));
+                if win::shelf::copy_files_to_clipboard(hwnd, &paths) {
+                    win::clipboard::paste_into_foreground();
+                }
+            });
+            self.shelf_copied_until = now + 1.2;
+            return true;
+        }
+        false
     }
 
     fn rows_in_tab(&self) -> usize {
@@ -6810,6 +6870,7 @@ impl IslandView {
         let all_paths = self.shelf.paths();
         let copy_paths = all_paths.clone();
         let drag_paths = all_paths;
+        let copied = now < self.shelf_copied_until;
 
         let header = div()
             .w_full()
@@ -6844,7 +6905,7 @@ impl IslandView {
                             .h(px(22.0 * k))
                             .px(px(8.0 * k))
                             .rounded_full()
-                            .bg(rgba(p.chip_off_bg))
+                            .bg(rgba(if copied { (accent << 8) | 0x33 } else { p.chip_off_bg }))
                             .hover(|s| s.bg(rgba(p.hover)))
                             .cursor_pointer()
                             .flex()
@@ -6852,12 +6913,19 @@ impl IslandView {
                             .items_center()
                             .gap(px(4.0 * k))
                             .text_size(px(10.5 * k))
-                            .text_color(rgb(p.text))
-                            .child(Self::icon("icons/copy.svg", 11.0 * k, p.text))
-                            .child(self.tr("Copy all"))
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                win::shelf::copy_files_to_clipboard(&copy_paths);
+                            .text_color(rgb(if copied { accent } else { p.text }))
+                            .child(Self::icon("icons/copy.svg", 11.0 * k, if copied { accent } else { p.text }))
+                            .child(if copied { self.tr("Copied") } else { self.tr("Copy all") })
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                let hwnd_val = this.hwnd.map(|h| h.0 as isize);
+                                let paths = copy_paths.clone();
+                                let _ = std::thread::Builder::new().name("ri-shelf-copy".into()).spawn(move || {
+                                    let hwnd = hwnd_val.map(|v| HWND(v as *mut _));
+                                    win::shelf::copy_files_to_clipboard(hwnd, &paths);
+                                });
+                                this.shelf_copied_until = this.now() + 1.4;
                                 cx.stop_propagation();
+                                cx.notify();
                             })),
                     )
                     .child(
@@ -6878,10 +6946,10 @@ impl IslandView {
                             .text_color(rgb(accent))
                             .child(Self::icon("icons/upload.svg", 11.0 * k, accent))
                             .child(self.tr("Drag all"))
-                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                win::shelf::begin_press(drag_paths.clone(), true);
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                this.begin_shelf_press(drag_paths.clone(), true);
                                 cx.stop_propagation();
-                            }),
+                            })),
                     )
                     .child(
                         div()
@@ -6896,7 +6964,8 @@ impl IslandView {
                             .text_size(px(10.5 * k))
                             .text_color(rgb(p.dim))
                             .child(self.tr("Clear"))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                this.shelf_press = None;
                                 this.tx.send(Event::ShelfClear);
                                 cx.stop_propagation();
                                 cx.notify();
@@ -6942,10 +7011,10 @@ impl IslandView {
                 .flex_row()
                 .items_center()
                 .gap(px(7.0 * k))
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                    win::shelf::begin_press(vec![drag_path.clone()], true);
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                    this.begin_shelf_press(vec![drag_path.clone()], true);
                     cx.stop_propagation();
-                })
+                }))
                 .child(
                     div()
                         .size(px(30.0 * k))
@@ -8060,6 +8129,9 @@ impl Render for IslandView {
                 cx.notify();
             }))
             .on_drag_move::<ExternalPaths>(cx.listener(|this, _, _, cx| {
+                if win::shelf::is_dragging() {
+                    return;
+                }
                 let now = this.now();
                 this.drag_hover_until = now + 0.35;
                 if this.island.tucked() {
@@ -8074,6 +8146,9 @@ impl Render for IslandView {
                 cx.notify();
             }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                if win::shelf::is_dragging() {
+                    return;
+                }
                 this.drag_hover_until = 0.0;
                 this.add_shelf_paths(paths.paths().to_vec(), cx);
             }))

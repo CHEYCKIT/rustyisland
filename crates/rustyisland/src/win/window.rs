@@ -90,6 +90,11 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         WM_MOUSEACTIVATE if !FOCUSABLE.load(Ordering::Relaxed) => {
             return LRESULT(MA_NOACTIVATE as isize);
         }
+        // Run outbound shelf OLE drag on the UI thread outside GPUI's event borrows.
+        m if m == super::shelf::WM_START_SHELF_DRAG => {
+            super::shelf::run_pending_drag(hwnd);
+            return LRESULT(0);
+        }
         _ => {}
     }
     let key = hwnd.0 as isize;
