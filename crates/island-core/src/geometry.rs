@@ -140,7 +140,7 @@ pub fn open_height(tab: crate::state::Tab, items: usize) -> f32 {
         Tab::Timer => 206.0,
         // the list, under its "Clear all" line once there is something to clear
         Tab::Notifications => {
-            let clear = if items > 0 { 24.0 } else { 0.0 };
+            let clear = 24.0;
             (bar + 12.0 + clear + 64.0 * items.clamp(1, 5) as f32).clamp(136.0, OPEN_SIZE.1)
         }
         Tab::Clipboard => (bar + 12.0 + 36.0 + 38.0 * items.clamp(1, 8) as f32).clamp(168.0, OPEN_SIZE.1),

@@ -33,7 +33,7 @@ use island_core::marquee::{self, Marquee};
 use island_core::media::{self, AppFilter, AutoPause};
 use island_core::motion::{Anim, Spring};
 use island_core::notifications::{Feed, Notif, ago, is_own, own_id};
-use island_core::settings::{Backdrop, ClipLayout, FilterMode, IdleNotch, Monitor, ProgressStyle, Settings, Style, TimerView};
+use island_core::settings::{Backdrop, ClipLayout, FilterMode, IdleNotch, Monitor, ProgressStyle, Settings, Style, TimerView, VisualizerStyle};
 use island_core::shelf::{self, Shelf};
 use island_core::waveform::{self, BeatDetector};
 use island_core::stopwatch::{self, Stopwatch};
@@ -787,6 +787,7 @@ struct IslandView {
     open: Anim,
     peek: Anim,
     mini: Anim,
+    reveal: Anim,
     tuck: Anim,
     oh: Anim,
     animating: bool,
@@ -847,6 +848,8 @@ struct IslandView {
     drag_seek: Option<f32>,
     /// Tracks `(forward, at)` for invisible ±5s double-click zones flanking the volume slider.
     last_seek_tap: Option<(bool, Instant)>,
+    /// Tracks prior hidden state so returning from hidden snaps straight into the mini bar (#65).
+    was_hidden: bool,
     notif_scroll: ScrollHandle,
     device_scroll: ScrollHandle,
     clip_scroll: ScrollHandle,
@@ -1126,6 +1129,7 @@ impl IslandView {
             open: Anim::new(0.0, Spring::CLOSE),
             peek: Anim::new(0.0, Spring::SNAP),
             mini: Anim::new(0.0, Spring::SNAP),
+            reveal: Anim::new(1.0, Spring::OPEN),
             tuck: Anim::new(0.0, Spring::CLOSE),
             oh: Anim::new(
                 geometry::open_height(Tab::Music, 1) as f64 * k,
@@ -1182,6 +1186,7 @@ impl IslandView {
             seek_hold: HashMap::new(),
             drag_seek: None,
             last_seek_tap: None,
+            was_hidden: false,
             notif_scroll: ScrollHandle::new(),
             device_scroll: ScrollHandle::new(),
             clip_scroll: ScrollHandle::new(),
@@ -1524,6 +1529,7 @@ impl IslandView {
 
         // Refresh the closed mini equalizer at ~20 FPS (not every vsync) and only when actually visible.
         let eq_active = !self.settings.reduce_motion
+            && self.settings.visualizer_style != VisualizerStyle::Off
             && !self.island.tucked()
             && (!self.island.hidden() || self.mini_flash_reveal(now))
             && self.island.mode() == Mode::Closed
@@ -1561,6 +1567,9 @@ impl IslandView {
         }
         if self.peek.target() != peek_to {
             self.peek.retarget(now, peek_to, Spring::SNAP);
+            changed = true;
+        }
+        if self.sync_hidden_transition(now) {
             changed = true;
         }
         let mini_to = if self.mini_active(now) { 1.0 } else { 0.0 };
@@ -1686,15 +1695,26 @@ impl IslandView {
                         let live_ids: HashSet<u32> = self.feed.items().map(|x| x.id).collect();
                         self.toast_icons.retain(|k, _| live_ids.contains(k));
                         self.prune_imgs();
-                        // A running focus session holds the pop-up; the notification is still listed in its tab.
+                        // A running focus session, the Notifications popup toggle, fullscreen hiding, or Windows
+                        // Do Not Disturb / exclusive fullscreen holds the pop-up; the notification is still listed in its tab (#63).
                         // One view makes the sound, however many monitors show the island. The island's own
                         // notifications already chime.
-                        if peek && !silent && self.is_primary && self.settings.notification_sound && !is_own(id) && !popups_held() {
+                        let suppress_popup = !self.settings.notification_popups
+                            || self.island.hidden_by_fullscreen()
+                            || win::window::suppress_notification_popup();
+                        if peek
+                            && !silent
+                            && self.is_primary
+                            && self.settings.notification_sound
+                            && !is_own(id)
+                            && !popups_held()
+                            && !suppress_popup
+                        {
                             win::sound::notification();
                         }
-                        if peek && (is_own(id) || !popups_held()) {
+                        if peek && (is_own(id) || (!popups_held() && !suppress_popup)) {
                             self.island.notification(now);
-                            if self.island.hidden() {
+                            if self.island.hidden() && !self.island.hidden_by_fullscreen() {
                                 if let Some(h) = self.hwnd {
                                     win::window::force_topmost(h);
                                 }
@@ -1864,6 +1884,7 @@ impl IslandView {
                     let was_fs = self.island.hidden_by_fullscreen();
                     self.island.fullscreen(cover == Cover::FullScreen);
                     self.island.maximized(cover == Cover::Maximized);
+                    self.sync_hidden_transition(now);
                     if self.island.tucked() && !self.island.hidden_by_fullscreen() {
                         self.last_region = now;
                         win::window::wish_concealed(false);
@@ -1893,6 +1914,7 @@ impl IslandView {
                         self.osd_until = 0.0;
                         self.timer_done_until = 0.0;
                         self.mini = Anim::new(0.0, Spring::SNAP);
+                        self.reveal = Anim::new(0.0, Spring::OPEN);
                         self.osd_anim = Anim::new(0.0, Spring::SNAP);
                     }
                     // also when the island is held over a full-screen program that just took the foreground back (#24)
@@ -2044,6 +2066,10 @@ impl IslandView {
                 }
                 Event::HistoryRemove { id } => {
                     self.history.remove(id);
+                    self.prune_clip_images();
+                }
+                Event::HistoryClearUnpinned => {
+                    self.history.clear_unpinned();
                     self.prune_clip_images();
                 }
                 Event::ShelfAdd(paths) => {
@@ -2539,6 +2565,33 @@ impl IslandView {
         }
     }
 
+    /// Smoothly springs the island out of the top wake strip when returning from hidden without flashing the idle pill (#65).
+    fn sync_hidden_transition(&mut self, now: f64) -> bool {
+        let hidden_now = self.island.hidden();
+        if hidden_now == self.was_hidden {
+            return false;
+        }
+        self.was_hidden = hidden_now;
+        if hidden_now {
+            self.reveal = Anim::new(0.0, Spring::OPEN);
+        } else {
+            let start_rev = if self.settings.reduce_motion {
+                1.0
+            } else if self.mini_active(now) {
+                let cur = self.mini.value(now).clamp(0.0, 1.0);
+                self.mini = Anim::new(1.0, Spring::SNAP);
+                cur
+            } else {
+                0.0
+            };
+            self.reveal = Anim::new(start_rev, Spring::OPEN);
+            if start_rev < 1.0 {
+                self.reveal.retarget(now, 1.0, Spring::OPEN);
+            }
+        }
+        true
+    }
+
     fn live(&self, now: f64, strip: bool) -> Layout {
         let mut l = self.layout;
         if strip && self.island.hidden() {
@@ -2565,6 +2618,18 @@ impl IslandView {
         let osd_v = self.osd_anim.value(now).clamp(0.0, 1.0) as f32;
         if osd_v > 0.001 {
             l.closed = RectF::lerp(l.closed, l.osd, osd_v);
+        }
+        if strip && !self.island.hidden() {
+            let rev_raw = self.reveal.value(now) as f32;
+            if (1.0 - rev_raw).abs() > 0.001 {
+                let w = geometry::wake_zone(&l);
+                let wake = RectF::new(w.x - l.window.x, w.y - l.window.y, w.w, w.h);
+                let rev_shape = rev_raw.clamp(0.0, 1.08);
+                let rev_v = rev_raw.clamp(0.0, 1.0);
+                l.closed = RectF::lerp(wake, l.closed, rev_shape);
+                let (ct, cb) = l.closed_radii;
+                l.closed_radii = (ct * rev_v, w.h * 0.5 + (cb - w.h * 0.5) * rev_v);
+            }
         }
         let tuck_raw = self.tuck.value(now) as f32;
         let tuck_v = tuck_raw.clamp(0.0, 1.0);
@@ -2966,6 +3031,29 @@ impl IslandView {
     }
 
     /// Tiny wave glyph for the Settings progress-bar style cycle chip.
+    fn viz_chip_icon(sz: f32, color: u32) -> impl IntoElement {
+        let hs = [0.46_f32, 0.92, 0.64];
+        let mut row = div()
+            .w(px(sz))
+            .h(px(sz))
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_end()
+            .justify_center()
+            .gap(px((sz * 0.14).max(1.0)));
+        for h in hs {
+            row = row.child(
+                div()
+                    .w(px((sz * 0.21).max(1.5)))
+                    .h(px((sz * h).max(2.0)))
+                    .rounded_full()
+                    .bg(rgb(color)),
+            );
+        }
+        row
+    }
+
     fn wave_chip_icon(sz: f32, color: u32) -> impl IntoElement {
         canvas(
             |_, _, _| {},
@@ -4617,6 +4705,18 @@ impl IslandView {
                             .child({
                                 let back_app = row.app.clone();
                                 let fwd_app = row.app.clone();
+                                let shuf_app = row.app.clone();
+                                let rep_app = row.app.clone();
+                                let can_shuffle = row.can_shuffle;
+                                let shuffle_on = row.shuffle;
+                                let can_repeat = row.can_repeat;
+                                let repeat_mode = row.repeat;
+                                let active_hex = if self.settings.rusty_theme {
+                                    self.accent()
+                                } else {
+                                    row.accent.unwrap_or(self.accent())
+                                };
+                                let pct_left = if can_repeat { 136.0 * k } else { 112.0 * k };
                                 div()
                                     .flex_1()
                                     .flex()
@@ -4639,6 +4739,35 @@ impl IslandView {
                                                 }
                                             })),
                                     )
+                                    .when(can_shuffle, |d| {
+                                        d.child(
+                                            div()
+                                                .id("shuffle-btn")
+                                                .size(px(20.0 * k))
+                                                .mr(px(4.0 * k))
+                                                .rounded(px(6.0 * k))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(rgba(hover_col)))
+                                                .child(Self::icon(
+                                                    "icons/shuffle.svg",
+                                                    12.0 * k,
+                                                    if shuffle_on { active_hex } else { dim_hex },
+                                                ))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let next = !shuffle_on;
+                                                    if let Some(r) = this.rows.iter_mut().find(|r| r.app == shuf_app) {
+                                                        r.shuffle = next;
+                                                    }
+                                                    let _ = this.media_cmd.send(Cmd::Shuffle(shuf_app.clone(), next));
+                                                    cx.stop_propagation();
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .relative()
@@ -4706,7 +4835,7 @@ impl IslandView {
                                                 d.child(
                                                     div()
                                                         .absolute()
-                                                        .left(px(112.0 * k))
+                                                        .left(px(pct_left))
                                                         .top_0()
                                                         .h_full()
                                                         .flex()
@@ -4717,6 +4846,45 @@ impl IslandView {
                                                 )
                                             }),
                                     )
+                                    .when(can_repeat, |d| {
+                                        let rep_icon = if repeat_mode == win::media::RepeatMode::One {
+                                            "icons/repeat-1.svg"
+                                        } else {
+                                            "icons/repeat.svg"
+                                        };
+                                        let rep_on = repeat_mode != win::media::RepeatMode::Off;
+                                        d.child(
+                                            div()
+                                                .id("repeat-btn")
+                                                .size(px(20.0 * k))
+                                                .ml(px(4.0 * k))
+                                                .rounded(px(6.0 * k))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(rgba(hover_col)))
+                                                .child(Self::icon(
+                                                    rep_icon,
+                                                    12.0 * k,
+                                                    if rep_on { active_hex } else { dim_hex },
+                                                ))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let next = match repeat_mode {
+                                                        win::media::RepeatMode::Off => win::media::RepeatMode::All,
+                                                        win::media::RepeatMode::All => win::media::RepeatMode::One,
+                                                        win::media::RepeatMode::One => win::media::RepeatMode::Off,
+                                                    };
+                                                    if let Some(r) = this.rows.iter_mut().find(|r| r.app == rep_app) {
+                                                        r.repeat = next;
+                                                    }
+                                                    let _ = this.media_cmd.send(Cmd::Repeat(rep_app.clone(), next));
+                                                    cx.stop_propagation();
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .id("seek-fwd-5")
@@ -5000,22 +5168,53 @@ impl IslandView {
             );
         }
         let list = self.scrolled("notif-list", &self.notif_scroll, col);
-        if self.feed.is_empty() {
-            return list.into_any_element();
-        }
-        let clear = div()
+        let popups_off = !self.settings.notification_popups;
+        let p = self.pal;
+        let header = div()
             .flex_none()
             .flex()
             .flex_row()
-            .justify_start()
-            .child(self.chip_c("notif-clear", self.tr("Clear all"), false, cx, |t, _, cx| t.clear_notifs(cx)));
+            .items_center()
+            .justify_between()
+            .child(if self.feed.is_empty() {
+                div().into_any_element()
+            } else {
+                self.chip_c("notif-clear", self.tr("Clear all"), false, cx, |t, _, cx| t.clear_notifs(cx))
+                    .into_any_element()
+            })
+            .child(
+                div()
+                    .id("notif-popups")
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0 * k))
+                    .px(px(6.0 * k))
+                    .py(px(2.5 * k))
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(rgba(if popups_off { p.chip_on_bg } else { p.chip_off_bg }))
+                    .text_color(rgb(if popups_off { p.chip_on_text } else { p.text }))
+                    .text_size(px(10.5 * k))
+                    .child(Self::icon(
+                        if popups_off { "icons/bell-off.svg" } else { "icons/bell.svg" },
+                        10.5 * k,
+                        if popups_off { p.chip_on_text } else { p.text },
+                    ))
+                    .child(if popups_off { self.tr("Popups off") } else { self.tr("Popups") })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.edit(window, cx, |s| s.notification_popups = !s.notification_popups);
+                        cx.stop_propagation();
+                    })),
+            );
         div()
             .flex_1()
             .min_h(px(0.0))
             .flex()
             .flex_col()
             .gap(px(4.0 * k))
-            .child(clear)
+            .child(header)
             .child(list)
             .into_any_element()
     }
@@ -5256,51 +5455,70 @@ impl IslandView {
                         |t, w, cx| t.edit(w, cx, |s| s.clip_layout = ClipLayout::Card),
                     )),
             )
-            .child(if self.searching {
+            .child({
+                let has_unpinned = self.history.entries().iter().any(|e| !e.pinned);
                 div()
-                    .id("search-field")
-                    .track_focus(&self.focus)
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(5.0 * k))
-                    .px(px(7.0 * k))
-                    .py(px(2.5 * k))
-                    .rounded_lg()
-                    .bg(rgba(p.search))
-                    .text_size(px(11.5 * k))
-                    .text_color(rgb(p.text))
-                    .child(Self::icon("icons/search.svg", 11.5 * k, p.dim))
-                    .child(if self.search.is_empty() {
-                        self.tr("Type to search")
-                    } else {
-                        format!("{}|", self.search)
+                    .when(has_unpinned && !self.searching, |d| {
+                        d.child(self.chip_c("clip-clear", self.tr("Clear"), false, cx, |t, _, cx| {
+                            t.history.clear_unpinned();
+                            t.prune_clip_images();
+                            t.sync_history(Event::HistoryClearUnpinned);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }))
                     })
-                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                        match ev.keystroke.key.as_str() {
-                            "escape" => this.end_search(),
-                            "backspace" => {
-                                this.search.pop();
-                            }
-                            _ => {
-                                if let Some(c) = &ev.keystroke.key_char {
-                                    if !ev.keystroke.modifiers.control
-                                        && !ev.keystroke.modifiers.alt
-                                    {
-                                        this.search.push_str(c);
+                    .child(if self.searching {
+                        div()
+                            .id("search-field")
+                            .track_focus(&self.focus)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0 * k))
+                            .px(px(7.0 * k))
+                            .py(px(2.5 * k))
+                            .rounded_lg()
+                            .bg(rgba(p.search))
+                            .text_size(px(11.5 * k))
+                            .text_color(rgb(p.text))
+                            .child(Self::icon("icons/search.svg", 11.5 * k, p.dim))
+                            .child(if self.search.is_empty() {
+                                self.tr("Type to search")
+                            } else {
+                                format!("{}|", self.search)
+                            })
+                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                                match ev.keystroke.key.as_str() {
+                                    "escape" => this.end_search(),
+                                    "backspace" => {
+                                        this.search.pop();
+                                    }
+                                    _ => {
+                                        if let Some(c) = &ev.keystroke.key_char {
+                                            if !ev.keystroke.modifiers.control
+                                                && !ev.keystroke.modifiers.alt
+                                            {
+                                                this.search.push_str(c);
+                                            }
+                                        }
                                     }
                                 }
-                            }
-                        }
-                        cx.notify();
-                    }))
-            } else {
-                div()
-                    .id("search")
-                    .cursor_pointer()
-                    .p(px(3.0 * k))
-                    .child(Self::icon("icons/search.svg", 13.5 * k, p.dim))
-                    .on_click(cx.listener(|this, _, window, cx| this.begin_search(window, cx)))
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .id("search")
+                            .cursor_pointer()
+                            .p(px(3.0 * k))
+                            .child(Self::icon("icons/search.svg", 13.5 * k, p.dim))
+                            .on_click(cx.listener(|this, _, window, cx| this.begin_search(window, cx)))
+                            .into_any_element()
+                    })
             });
 
         let card = self.settings.clip_layout == ClipLayout::Card;
@@ -5741,6 +5959,14 @@ impl IslandView {
             idle_chips = idle_chips.child(div().when(capped, |d| d.opacity(0.4).cursor_default()).child(chip));
         }
         // In the gap between Idle chips and Sound: cycles through the Music progress-bar styles.
+        let vstyle_label = match s.visualizer_style {
+            VisualizerStyle::Bars => self.tr("Bars"),
+            VisualizerStyle::Blocks => self.tr("Blocks"),
+            VisualizerStyle::Wave => self.tr("Wave"),
+            VisualizerStyle::Dots => self.tr("Dots"),
+            VisualizerStyle::Pulse => self.tr("Pulse"),
+            VisualizerStyle::Off => self.tr("Off"),
+        };
         let pstyle = s.progress_style;
         let pstyle_label = match pstyle {
             ProgressStyle::Wave => self.tr("Wave"),
@@ -5751,11 +5977,40 @@ impl IslandView {
             ProgressStyle::Hearts => self.tr("Hearts"),
         };
         let mut idle_controls = div()
-            .flex_none()
+            .flex_shrink_1()
+            .min_w(px(0.0))
             .flex()
             .flex_row()
             .items_center()
             .gap(px(4.0 * k));
+        idle_controls = idle_controls.child(
+            div()
+                .id("mini-viz-style")
+                .flex_shrink_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(3.5 * k))
+                .px(px(5.5 * k))
+                .py(px(2.5 * k))
+                .rounded_md()
+                .cursor_pointer()
+                .bg(rgba(p.chip_off_bg))
+                .hover(move |st| st.bg(rgba(p.hover)))
+                .child(Self::viz_chip_icon(10.5 * k, p.text))
+                .child(
+                    div()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(10.5 * k))
+                        .text_color(rgb(p.text))
+                        .child(vstyle_label),
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.edit(window, cx, |s| s.visualizer_style = s.visualizer_style.next());
+                })),
+        );
         idle_controls = idle_controls.child(
             div()
                 .id("music-progress-style")
@@ -7852,6 +8107,188 @@ impl IslandView {
         }
     }
 
+    fn mini_visualizer(&self, now: f64, playing: bool, eq_col: u32, k: f32) -> AnyElement {
+        let active = playing && !self.settings.reduce_motion;
+        match self.settings.visualizer_style {
+            VisualizerStyle::Off => div().into_any_element(),
+            VisualizerStyle::Bars => {
+                let freqs = [6.8_f64, 9.4, 7.6, 11.2];
+                let phases = [0.0_f64, 1.4, 2.7, 0.9];
+                let mut eq = div()
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(1.8 * k))
+                    .pr(px(2.0 * k));
+                for i in 0..4 {
+                    let h = if active {
+                        let s = (now * freqs[i] + phases[i]).sin() * 0.5 + 0.5;
+                        (3.5 + s as f32 * 8.5) * k
+                    } else if playing {
+                        (5.0 + ((i % 2) as f32) * 3.5) * k
+                    } else {
+                        3.0 * k
+                    };
+                    eq = eq.child(div().w(px(2.2 * k)).h(px(h)).rounded_full().bg(rgb(eq_col)));
+                }
+                eq.into_any_element()
+            }
+            VisualizerStyle::Blocks => {
+                // 4-column x 5-row segmented LED block equalizer
+                let freqs = [6.2_f64, 8.9, 7.4, 10.6];
+                let phases = [0.2_f64, 1.7, 3.1, 0.8];
+                let mut row = div()
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_end()
+                    .h(px(14.0 * k))
+                    .gap(px(1.5 * k))
+                    .pr(px(2.0 * k));
+                for i in 0..4 {
+                    let lit: usize = if active {
+                        let s1 = (now * freqs[i] + phases[i]).sin();
+                        let s2 = (now * (freqs[i] * 0.57) + phases[i] * 1.9).cos();
+                        let v = ((s1 * 0.65 + s2 * 0.35) * 0.5 + 0.5).clamp(0.0, 1.0);
+                        1 + (v * 4.49) as usize
+                    } else if playing {
+                        [4, 2, 3, 2][i]
+                    } else {
+                        1
+                    };
+                    let mut col = div().flex().flex_col().justify_end().gap(px(1.1 * k));
+                    for _ in 0..lit.min(5) {
+                        col = col.child(
+                            div()
+                                .w(px(2.6 * k))
+                                .h(px(1.9 * k))
+                                .rounded(px(0.55 * k))
+                                .bg(rgb(eq_col)),
+                        );
+                    }
+                    row = row.child(col);
+                }
+                row.into_any_element()
+            }
+            VisualizerStyle::Wave => {
+                let t0 = if active { now as f32 } else { 0.0 };
+                let amp_scale = if active { 1.0_f32 } else if playing { 0.55 } else { 0.0 };
+                canvas(
+                    |_, _, _| {},
+                    move |b, _, window, _| {
+                        let ox = f32::from(b.origin.x);
+                        let oy = f32::from(b.origin.y);
+                        let w = f32::from(b.size.width);
+                        let h = f32::from(b.size.height);
+                        let cy = oy + h * 0.5;
+                        let n = 22usize;
+                        let pts: Vec<(f32, f32)> = (0..=n)
+                            .map(|i| {
+                                let u = i as f32 / n as f32;
+                                let env = (u * std::f32::consts::PI).sin();
+                                let w1 = (u * std::f32::consts::TAU * 1.5 - t0 * 7.5).sin();
+                                let w2 = (u * std::f32::consts::TAU * 2.5 + t0 * 4.8).cos() * 0.35;
+                                let x = ox + 1.0 + u * (w - 2.0);
+                                let y = cy - (w1 + w2) * env * (h * 0.34) * amp_scale;
+                                (x, y)
+                            })
+                            .collect();
+                        let hw = vec![(0.85 * k).max(0.7); pts.len()];
+                        Self::paint_ribbon(window, &pts, &hw, rgb(eq_col));
+                    },
+                )
+                .flex_none()
+                .w(px(20.0 * k))
+                .h(px(14.0 * k))
+                .mr(px(2.0 * k))
+                .into_any_element()
+            }
+            VisualizerStyle::Dots => {
+                let t0 = if active { now } else { 0.0 };
+                canvas(
+                    |_, _, _| {},
+                    move |b, _, window, _| {
+                        let ox = f32::from(b.origin.x);
+                        let oy = f32::from(b.origin.y);
+                        let w = f32::from(b.size.width);
+                        let h = f32::from(b.size.height);
+                        let freqs = [6.6_f64, 9.2, 7.8, 10.8];
+                        let phases = [0.0_f64, 1.3, 2.5, 0.7];
+                        let r = (1.35 * k).max(1.0);
+                        let step = w / 4.0;
+                        for i in 0..4 {
+                            let cx = ox + step * (i as f32 + 0.5);
+                            let v = if active {
+                                ((t0 * freqs[i] + phases[i]).sin() * 0.5 + 0.5) as f32
+                            } else if playing {
+                                [0.7, 0.4, 0.85, 0.5][i]
+                            } else {
+                                0.0
+                            };
+                            let peak_y = oy + h - r - 1.0 - v * (h - r * 2.0 - 2.0);
+                            Self::paint_circle(window, cx, peak_y, r, rgb(eq_col));
+                            if v > 0.18 {
+                                let t1 = peak_y + r * 2.5;
+                                if t1 + r <= oy + h {
+                                    Self::paint_circle(window, cx, t1, r * 0.85, rgba((eq_col << 8) | 0x70));
+                                }
+                                let t2 = peak_y + r * 4.8;
+                                if t2 + r <= oy + h {
+                                    Self::paint_circle(window, cx, t2, r * 0.72, rgba((eq_col << 8) | 0x33));
+                                }
+                            }
+                        }
+                    },
+                )
+                .flex_none()
+                .w(px(17.0 * k))
+                .h(px(14.0 * k))
+                .mr(px(2.0 * k))
+                .into_any_element()
+            }
+            VisualizerStyle::Pulse => {
+                let t0 = if active { now as f32 } else { 0.0 };
+                canvas(
+                    |_, _, _| {},
+                    move |b, _, window, _| {
+                        let cx = f32::from(b.origin.x) + f32::from(b.size.width) * 0.5;
+                        let cy = f32::from(b.origin.y) + f32::from(b.size.height) * 0.5;
+                        let max_r = f32::from(b.size.height).min(f32::from(b.size.width)) * 0.44;
+                        let pulse = if active { (t0 * 5.2).sin() * 0.5 + 0.5 } else if playing { 0.5 } else { 0.0 };
+                        let core_r = (1.9 + pulse * 0.9) * k;
+                        Self::paint_circle(window, cx, cy, core_r, rgb(eq_col));
+                        if playing {
+                            for ring_i in 0..2 {
+                                let phase = if active {
+                                    (t0 * 1.15 + ring_i as f32 * 0.5).fract()
+                                } else {
+                                    0.45 + ring_i as f32 * 0.35
+                                };
+                                let rad = core_r + 1.0 * k + phase * (max_r - core_r).max(1.0);
+                                let alpha = ((1.0 - phase).powf(1.2) * 210.0).round() as u32;
+                                let segs = 24usize;
+                                let pts: Vec<(f32, f32)> = (0..=segs)
+                                    .map(|s| {
+                                        let a = (s as f32 / segs as f32) * std::f32::consts::TAU;
+                                        (cx + a.cos() * rad, cy + a.sin() * rad)
+                                    })
+                                    .collect();
+                                let hw = vec![(0.65 * k).max(0.55); pts.len()];
+                                Self::paint_ribbon(window, &pts, &hw, rgba((eq_col << 8) | alpha.min(255)));
+                            }
+                        }
+                    },
+                )
+                .flex_none()
+                .w(px(15.0 * k))
+                .h(px(15.0 * k))
+                .mr(px(2.0 * k))
+                .into_any_element()
+            }
+        }
+    }
+
     fn mini_content(
         &self,
         now: f64,
@@ -7884,24 +8321,7 @@ impl IslandView {
         } else {
             row.and_then(|r| r.accent).unwrap_or(p.dim)
         };
-        let freqs = [6.8_f64, 9.4, 7.6, 11.2];
-        let phases = [0.0_f64, 1.4, 2.7, 0.9];
-        let mut eq = div()
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(1.8 * k))
-            .pr(px(2.0 * k));
-        for i in 0..4 {
-            let h = if playing {
-                let s = (now * freqs[i] + phases[i]).sin() * 0.5 + 0.5;
-                (3.5 + s as f32 * 8.5) * k
-            } else {
-                3.0 * k
-            };
-            eq = eq.child(div().w(px(2.2 * k)).h(px(h)).rounded_full().bg(rgb(eq_col)));
-        }
+        let eq = self.mini_visualizer(now, playing, eq_col, k);
 
         div()
             .size_full()
@@ -7985,6 +8405,7 @@ impl Render for IslandView {
             || !(self.open.done(now)
                 && self.peek.done(now)
                 && self.mini.done(now)
+                && self.reveal.done(now)
                 && self.tuck.done(now)
                 && self.oh.done(now)
                 && self.play_anim.done(now)
@@ -8203,7 +8624,14 @@ impl Render for IslandView {
             );
         } else if tuck_v >= 0.5 {
         } else if mini_v > 0.5 && (!self.island.hidden() || self.island.hidden_soft()) {
-            let mini_alpha = ((mini_v - 0.45) / 0.45).clamp(0.0, 1.0) * (1.0 - tuck_v * 2.0).clamp(0.0, 1.0);
+            let rev_alpha = if self.island.hidden() {
+                1.0
+            } else {
+                ((self.reveal.value(now) as f32 - 0.35) / 0.55).clamp(0.0, 1.0)
+            };
+            let mini_alpha = ((mini_v - 0.45) / 0.45).clamp(0.0, 1.0)
+                * (1.0 - tuck_v * 2.0).clamp(0.0, 1.0)
+                * rev_alpha;
             let content = if now < self.timer_done_until {
                 self.timer_done_content(cx).into_any_element()
             } else if self.music_mini_active(now) {
@@ -8218,11 +8646,12 @@ impl Render for IslandView {
             };
             shape = shape.child(div().size_full().opacity(mini_alpha).child(content));
         } else if !self.island.hidden() {
+            let rev_alpha = ((self.reveal.value(now) as f32 - 0.35) / 0.55).clamp(0.0, 1.0);
             if let Some(idle) = self.idle_content() {
                 shape = shape.child(
                     div()
                         .size_full()
-                        .opacity((1.0 - p).clamp(0.0, 1.0) * (1.0 - tuck_v * 2.0).clamp(0.0, 1.0))
+                        .opacity((1.0 - p).clamp(0.0, 1.0) * (1.0 - tuck_v * 2.0).clamp(0.0, 1.0) * rev_alpha)
                         .child(idle),
                 );
             }

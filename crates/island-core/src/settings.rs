@@ -170,6 +170,38 @@ impl ProgressStyle {
     }
 }
 
+/// Visual style of the mini island audio visualizer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VisualizerStyle {
+    /// Classic 4 vertical bars.
+    #[default]
+    Bars,
+    /// 4-column segmented LED block stack.
+    Blocks,
+    /// Continuous animated sine ribbon.
+    Wave,
+    /// Bouncing peak dots with soft vertical trails.
+    Dots,
+    /// Concentric pulsing audio rings.
+    Pulse,
+    /// Hide the mini visualizer.
+    Off,
+}
+
+impl VisualizerStyle {
+    pub fn next(self) -> Self {
+        match self {
+            VisualizerStyle::Bars => VisualizerStyle::Blocks,
+            VisualizerStyle::Blocks => VisualizerStyle::Wave,
+            VisualizerStyle::Wave => VisualizerStyle::Dots,
+            VisualizerStyle::Dots => VisualizerStyle::Pulse,
+            VisualizerStyle::Pulse => VisualizerStyle::Off,
+            VisualizerStyle::Off => VisualizerStyle::Bars,
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -211,6 +243,8 @@ pub struct Settings {
     pub music_blur: bool,
     /// Visual style of the Music tab progress bar.
     pub progress_style: ProgressStyle,
+    /// Visual style of the mini island audio visualizer.
+    pub visualizer_style: VisualizerStyle,
     /// What the closed notch displays when idle (no music, timer, upcoming event, or OSD).
     pub idle_notch: IdleNotch,
     /// The widgets the idle notch shows side by side (Date + Time + Battery, ...). Empty: falls back to `idle_notch`.
@@ -218,6 +252,8 @@ pub struct Settings {
     /// The island's own sound for a new notification (#27), for those who turn Windows' banners off. Off by default:
     /// with banners on, Windows already plays one.
     pub notification_sound: bool,
+    /// Show notification pop-up peeks (toggled from the Notifications tab). When false, notifications are still logged.
+    pub notification_popups: bool,
     /// The Timer tab's current view (Timer, Stopwatch, Clock or Focus).
     pub timer_view: TimerView,
     /// Clipboard entries as one-line rows or as cards.
@@ -268,9 +304,11 @@ impl Default for Settings {
             music: true,
             music_blur: true,
             progress_style: ProgressStyle::Wave,
+            visualizer_style: VisualizerStyle::Bars,
             idle_notch: IdleNotch::Empty,
             idle_widgets: Vec::new(),
             notification_sound: false,
+            notification_popups: true,
             timer_view: TimerView::Timer,
             clip_layout: ClipLayout::List,
             music_pause_others: false,

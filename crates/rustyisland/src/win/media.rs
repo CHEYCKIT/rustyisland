@@ -10,6 +10,14 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Manager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 };
+use windows::Media::MediaPlaybackAutoRepeatMode;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RepeatMode {
+    Off,
+    All,
+    One,
+}
 
 use super::image::{self, Raw};
 use super::{Event, Tx};
@@ -34,6 +42,12 @@ pub struct Row {
     pub accent: Option<u32>,
     /// The player's own icon.
     pub icon: Option<Arc<Raw>>,
+    /// Whether the session advertises SMTC shuffle control and whether shuffle is active.
+    pub can_shuffle: bool,
+    pub shuffle: bool,
+    /// Whether the session advertises SMTC repeat control and its current repeat mode.
+    pub can_repeat: bool,
+    pub repeat: RepeatMode,
 }
 
 pub enum Cmd {
@@ -44,6 +58,10 @@ pub enum Cmd {
     Pause(Vec<String>),
     /// Seconds from the start.
     Seek(String, f64),
+    /// Toggle SMTC shuffle state.
+    Shuffle(String, bool),
+    /// Set SMTC repeat mode.
+    Repeat(String, RepeatMode),
     /// 0 to 1.
     Volume(f32),
     /// Toggle/set master speaker mute.
@@ -166,7 +184,29 @@ fn read(mgr: &Manager, clock: &Instant, cache: &mut Cache, wake: &mpsc::Sender<C
             }
         };
         let icon = cache.icons.entry(app.clone()).or_insert_with(|| super::appicon::for_app(&app)).clone();
-        let playing = s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).map(|st| st == Status::Playing).unwrap_or(false);
+        let info = s.GetPlaybackInfo().ok();
+        let playing = info
+            .as_ref()
+            .and_then(|i| i.PlaybackStatus().ok())
+            .map(|st| st == Status::Playing)
+            .unwrap_or(false);
+        let controls = info.as_ref().and_then(|i| i.Controls().ok());
+        let can_shuffle = controls.as_ref().and_then(|c| c.IsShuffleEnabled().ok()).unwrap_or(false);
+        let shuffle = info
+            .as_ref()
+            .and_then(|i| i.IsShuffleActive().ok())
+            .and_then(|r| r.Value().ok())
+            .unwrap_or(false);
+        let can_repeat = controls.as_ref().and_then(|c| c.IsRepeatEnabled().ok()).unwrap_or(false);
+        let repeat = match info
+            .as_ref()
+            .and_then(|i| i.AutoRepeatMode().ok())
+            .and_then(|r| r.Value().ok())
+        {
+            Some(MediaPlaybackAutoRepeatMode::List) => RepeatMode::All,
+            Some(MediaPlaybackAutoRepeatMode::Track) => RepeatMode::One,
+            _ => RepeatMode::Off,
+        };
         let (mut position, mut duration) = (0.0, 0.0);
         if let Ok(t) = s.GetTimelineProperties() {
             // TimeSpan is in 100 ns ticks
@@ -191,7 +231,24 @@ fn read(mgr: &Manager, clock: &Instant, cache: &mut Cache, wake: &mpsc::Sender<C
         if entry.0 != playing {
             *entry = (playing, now);
         }
-        rows.push(Row { app, title, artist, playing, position, duration, since: entry.1, cover, cover_hash, blur, accent, icon });
+        rows.push(Row {
+            app,
+            title,
+            artist,
+            playing,
+            position,
+            duration,
+            since: entry.1,
+            cover,
+            cover_hash,
+            blur,
+            accent,
+            icon,
+            can_shuffle,
+            shuffle,
+            can_repeat,
+            repeat,
+        });
     }
     if cache.covers.len() > 8 {
         cache.covers.retain(|k, _| active_cover_keys.contains(k));
@@ -219,6 +276,10 @@ fn read(mgr: &Manager, clock: &Instant, cache: &mut Cache, wake: &mpsc::Sender<C
             blur: None,
             accent: None,
             icon,
+            can_shuffle: false,
+            shuffle: false,
+            can_repeat: false,
+            repeat: RepeatMode::Off,
         });
     }
     rows
@@ -234,6 +295,10 @@ fn rows_changed(prev: &[Row], next: &[Row], elapsed: f64) -> bool {
             || a.title != b.title
             || a.artist != b.artist
             || a.playing != b.playing
+            || a.can_shuffle != b.can_shuffle
+            || a.shuffle != b.shuffle
+            || a.can_repeat != b.can_repeat
+            || a.repeat != b.repeat
             || (a.duration - b.duration).abs() > 0.5
             || a.accent != b.accent
             || a.cover.as_ref().map(Arc::as_ptr) != b.cover.as_ref().map(Arc::as_ptr)
@@ -323,6 +388,23 @@ pub fn spawn(tx: Tx) -> mpsc::Sender<Cmd> {
                     }
                     force = true;
                     should_read = true;
+                }
+                Cmd::Shuffle(app, active) => {
+                    if let Some(s) = find(&mgr, &app) {
+                        let _ = s.TryChangeShuffleActiveAsync(active);
+                    }
+                    fast_polls = 3;
+                }
+                Cmd::Repeat(app, mode) => {
+                    if let Some(s) = find(&mgr, &app) {
+                        let m = match mode {
+                            RepeatMode::Off => MediaPlaybackAutoRepeatMode::None,
+                            RepeatMode::All => MediaPlaybackAutoRepeatMode::List,
+                            RepeatMode::One => MediaPlaybackAutoRepeatMode::Track,
+                        };
+                        let _ = s.TryChangeAutoRepeatModeAsync(m);
+                    }
+                    fast_polls = 3;
                 }
                 Cmd::Volume(v) => {
                     super::volume::set(v);

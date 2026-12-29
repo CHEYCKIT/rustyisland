@@ -59,6 +59,7 @@ windows = { version = "0.62", features = [
     "Devices_Bluetooth_GenericAttributeProfile",
     "Foundation",
     "Foundation_Collections",
+    "Media",
     "Media_Control",
     "UI_Notifications",
     "UI_Notifications_Management",

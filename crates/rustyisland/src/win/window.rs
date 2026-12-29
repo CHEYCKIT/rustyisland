@@ -530,6 +530,65 @@ pub fn popup_menu(items: Vec<(u32, String)>, done: impl FnOnce(Option<u32>) + Se
     });
 }
 
+/// True when Windows Focus Assist / Do Not Disturb is active (Priority only or Alarms only).
+fn windows_dnd_active() -> bool {
+    #[repr(C)]
+    struct WnfStateName {
+        data: [u32; 2],
+    }
+    type NtQueryWnfStateDataFn = unsafe extern "system" fn(
+        state_name: *const WnfStateName,
+        type_id: *const std::ffi::c_void,
+        explicit_scope: *const std::ffi::c_void,
+        change_stamp: *mut u32,
+        buffer: *mut u8,
+        buffer_size: *mut u32,
+    ) -> i32;
+
+    // WNF_SHEL_QUIETHOURS_ACTIVE_PROFILE_CHANGED: 0 = Off, 1 = Priority only, 2 = Alarms only.
+    const QUIET_HOURS: WnfStateName = WnfStateName { data: [0xA3BF_1C75, 0x0D83_063E] };
+
+    unsafe {
+        let Ok(ntdll) = windows::Win32::System::LibraryLoader::GetModuleHandleW(windows::core::w!("ntdll.dll")) else {
+            return false;
+        };
+        let Some(proc) = windows::Win32::System::LibraryLoader::GetProcAddress(
+            ntdll,
+            windows::core::s!("NtQueryWnfStateData"),
+        ) else {
+            return false;
+        };
+        let query: NtQueryWnfStateDataFn = std::mem::transmute(proc);
+        let mut stamp: u32 = 0;
+        let mut profile: u32 = 0;
+        let mut size: u32 = std::mem::size_of::<u32>() as u32;
+        let status = query(
+            &QUIET_HOURS,
+            std::ptr::null(),
+            std::ptr::null(),
+            &mut stamp,
+            (&mut profile as *mut u32).cast::<u8>(),
+            &mut size,
+        );
+        status == 0 && size >= 4 && profile != 0
+    }
+}
+
+/// True when Windows reports Do Not Disturb, presentation mode, or an exclusive D3D fullscreen app
+/// where showing a topmost toast overlay would interrupt gameplay or respect quiet hours (#63).
+pub fn suppress_notification_popup() -> bool {
+    use windows::Win32::UI::Shell::{
+        QUNS_PRESENTATION_MODE, QUNS_QUIET_TIME, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+    };
+    if matches!(
+        unsafe { SHQueryUserNotificationState() },
+        Ok(QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE | QUNS_QUIET_TIME)
+    ) {
+        return true;
+    }
+    windows_dnd_active()
+}
+
 /// Hints Windows to reclaim cold startup and idle pages from the process working set.
 pub fn trim_working_set() {
     use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
