@@ -378,6 +378,25 @@ mod tests {
     }
 
     #[test]
+    fn korean_relative_labels_and_copy_feedback_are_translated() {
+        let c = builtin_for("KO_kr").unwrap();
+        assert_eq!(c.tr("Copied"), "복사됨");
+        assert_eq!(c.tr("Acrylic"), "아크릴");
+        assert_eq!(c.tr("now"), "지금");
+        assert_eq!(c.tr("yesterday"), "어제");
+        for (key, expected) in [
+            ("{} min", "5분 전"), ("{} h", "5시간 전"), ("{} d", "5일 전"),
+            ("{}m", "5분"), ("in {}m", "5분 후"), ("in {}h", "5시간 후"),
+        ] {
+            assert_eq!(c.tr_args(key, &[Arg::Pos("5")]), expected);
+            assert_eq!(Catalog::default().tr_args(key, &[Arg::Pos("5")]), key.replace("{}", "5"));
+        }
+        for key in c.keys() {
+            assert_ne!(c.get(key), Some("TODO"), "unresolved Korean key: {key}");
+        }
+    }
+
+    #[test]
     fn builtin_baseline_is_loaded() {
         let catalog = Catalog::builtin_zh_cn();
         assert!(!catalog.is_empty());
