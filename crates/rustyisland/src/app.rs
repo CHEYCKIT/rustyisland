@@ -32,7 +32,7 @@ use island_core::look::{RustyLook, blend_over};
 use island_core::marquee::{self, Marquee};
 use island_core::media::{self, AppFilter, AutoPause};
 use island_core::motion::{Anim, Spring};
-use island_core::notifications::{Feed, Notif, ago, is_own, own_id};
+use island_core::notifications::{Feed, Notif, RelativeAge, is_own, own_id, relative_age};
 use island_core::settings::{Backdrop, ClipLayout, FilterMode, IdleNotch, Monitor, ProgressStyle, Settings, Style, TimerView, VisualizerStyle};
 use island_core::shelf::{self, Shelf};
 use island_core::waveform::{self, BeatDetector};
@@ -938,6 +938,17 @@ impl IslandView {
     /// Translates an English source string and substitutes its placeholders.
     fn trf(&self, key: &str, args: &[Arg<'_>]) -> String {
         self.catalog.tr_args(key, args).into_owned()
+    }
+
+    /// Formats a relative age using the shared boundary logic and active catalog.
+    fn ago_text(&self, now: u64, at: u64) -> String {
+        match relative_age(now, at) {
+            RelativeAge::Now => self.tr("now"),
+            RelativeAge::Minutes(m) => self.trf("{} min", &[Arg::Pos(&m.to_string())]),
+            RelativeAge::Hours(h) => self.trf("{} h", &[Arg::Pos(&h.to_string())]),
+            RelativeAge::Yesterday => self.tr("yesterday"),
+            RelativeAge::Days(d) => self.trf("{} d", &[Arg::Pos(&d.to_string())]),
+        }
     }
 
     fn owner_for(pid: Option<u32>, s: &Settings) -> Option<win::owner::OwnerWatch> {
@@ -5113,7 +5124,7 @@ impl IslandView {
                         div()
                             .text_size(px(10.5 * k))
                             .text_color(rgb(p.dim))
-                            .child(ago(now, n.at)),
+                            .child(self.ago_text(now, n.at)),
                     )
                     .child(
                         div()
@@ -5351,8 +5362,8 @@ impl IslandView {
                             .text_size(px(8.5 * k))
                             .text_color(rgb(p.dim))
                             .child(match dims {
-                                Some(d) => format!("{d} · {}", ago(now, e.at)),
-                                None => ago(now, e.at),
+                                Some(d) => format!("{d} · {}", self.ago_text(now, e.at)),
+                                None => self.ago_text(now, e.at),
                             }),
                     )
                     .child(
@@ -5602,7 +5613,7 @@ impl IslandView {
                                 div()
                                     .text_size(px(10.5 * k))
                                     .text_color(rgb(p.dim))
-                                    .child(ago(now, e.at)),
+                                    .child(self.ago_text(now, e.at)),
                             ),
                     )
                     .into_any_element()
@@ -7533,7 +7544,7 @@ impl IslandView {
                 let on = self.timer.selected_secs() == secs;
                 presets = presets.child(self.chip_c(
                     ("tp", secs as usize),
-                    format!("{}m", secs / 60),
+                    self.trf("{}m", &[Arg::Pos(&(secs / 60).to_string())]),
                     on,
                     cx,
                     move |t, _, cx| {
@@ -7695,7 +7706,7 @@ impl IslandView {
             let mut presets = div().flex().flex_row().items_center().gap(px(4.0 * k));
             for secs in FOCUS_PRESETS_SECS {
                 let on = self.focus_timer.selected_secs() == secs;
-                presets = presets.child(self.chip_c(("fp", secs as usize), format!("{}m", secs / 60), on, cx, move |t, _, cx| {
+                presets = presets.child(self.chip_c(("fp", secs as usize), self.trf("{}m", &[Arg::Pos(&(secs / 60).to_string())]), on, cx, move |t, _, cx| {
                     t.focus_timer.set_preset(secs);
                     t.timer_done_until = 0.0;
                     cx.notify();
@@ -7962,11 +7973,11 @@ impl IslandView {
     ) -> impl IntoElement {
         let k = self.layout.scale;
         let badge = if ev.in_progress {
-            "now".to_string()
+            self.tr("now")
         } else if ev.minutes_until >= 60 {
-            format!("in {}h", ev.minutes_until / 60)
+            self.trf("in {}h", &[Arg::Pos(&(ev.minutes_until / 60).to_string())])
         } else {
-            format!("in {}m", ev.minutes_until)
+            self.trf("in {}m", &[Arg::Pos(&ev.minutes_until.to_string())])
         };
         div()
             .size_full()

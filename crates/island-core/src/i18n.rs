@@ -378,6 +378,39 @@ mod tests {
     }
 
     #[test]
+    fn korean_catalog_resolves_followup_keys_and_preserves_user_overrides() {
+        let base = Catalog::builtin_zh_cn();
+        let ko = builtin_for("ko-KR").unwrap();
+        for k in base.keys() {
+            assert!(ko.get(k).is_some(), "ko misses baseline key: {k}");
+        }
+        for k in ko.keys() {
+            let v = ko.get(k).unwrap();
+            assert_ne!(v, "TODO", "ko has untranslated TODO for: {k}");
+            for ph in ["{}", "{n}", "{name}", "{time_part}", "{month_name}"] {
+                assert_eq!(k.matches(ph).count(), v.matches(ph).count(), "ko: {k}");
+            }
+        }
+        assert_eq!(ko.tr("Copied"), "복사됨");
+        assert_eq!(ko.tr("Acrylic"), "아크릴");
+        assert_eq!(ko.tr("now"), "지금");
+        assert_eq!(ko.tr("yesterday"), "어제");
+        assert_eq!(ko.tr_args("{}m", &[Arg::Pos("25")]), "25분");
+        assert_eq!(ko.tr_args("in {}h", &[Arg::Pos("2")]), "2시간 후");
+        assert_eq!(ko.tr_args("in {}m", &[Arg::Pos("15")]), "15분 후");
+        assert_eq!(ko.tr_args("{} min", &[Arg::Pos("3")]), "3분 전");
+        assert_eq!(ko.tr_args("{} h", &[Arg::Pos("2")]), "2시간 전");
+        assert_eq!(ko.tr_args("{} d", &[Arg::Pos("5")]), "5일 전");
+
+        let mut merged = ko.clone();
+        merged.merge(Catalog::from_toml(r#""{}m" = "{}분 타이머"
+"Acrylic" = "커스텀""#).unwrap());
+        assert_eq!(merged.tr_args("{}m", &[Arg::Pos("5")]), "5분 타이머");
+        assert_eq!(merged.tr("Acrylic"), "커스텀");
+        assert_eq!(merged.tr("Copied"), "복사됨");
+    }
+
+    #[test]
     fn builtin_baseline_is_loaded() {
         let catalog = Catalog::builtin_zh_cn();
         assert!(!catalog.is_empty());

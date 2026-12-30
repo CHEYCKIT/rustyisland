@@ -93,16 +93,53 @@ impl Feed {
     }
 }
 
-/// "now", "3 min", "2 h", "yesterday", "5 d": how long ago, for a row's right edge.
-pub fn ago(now: u64, at: u64) -> String {
+/// Relative-age bucket computed with the canonical time boundaries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelativeAge {
+    Now,
+    Minutes(u64),
+    Hours(u64),
+    Yesterday,
+    Days(u64),
+}
+
+/// Classifies `now.saturating_sub(at)` using the original relative-age boundaries so English and
+/// localized formatting always transition at identical second thresholds.
+pub fn relative_age(now: u64, at: u64) -> RelativeAge {
     let s = now.saturating_sub(at);
     match s {
-        0..=44 => "now".into(),
-        45..=3599 => format!("{} min", (s + 30) / 60),
-        3600..=86_399 => format!("{} h", s / 3600),
-        86_400..=172_799 => "yesterday".into(),
-        _ => format!("{} d", s / 86_400),
+        0..=44 => RelativeAge::Now,
+        45..=3599 => RelativeAge::Minutes((s + 30) / 60),
+        3600..=86_399 => RelativeAge::Hours(s / 3600),
+        86_400..=172_799 => RelativeAge::Yesterday,
+        _ => RelativeAge::Days(s / 86_400),
     }
+}
+
+/// Formats a relative age through `catalog`, falling back to English source strings when absent.
+pub fn ago_in(now: u64, at: u64, catalog: &crate::i18n::Catalog) -> String {
+    use crate::i18n::Arg;
+    match relative_age(now, at) {
+        RelativeAge::Now => catalog.tr("now").to_owned(),
+        RelativeAge::Minutes(m) => {
+            let n = m.to_string();
+            catalog.tr_args("{} min", &[Arg::Pos(&n)]).into_owned()
+        }
+        RelativeAge::Hours(h) => {
+            let n = h.to_string();
+            catalog.tr_args("{} h", &[Arg::Pos(&n)]).into_owned()
+        }
+        RelativeAge::Yesterday => catalog.tr("yesterday").to_owned(),
+        RelativeAge::Days(d) => {
+            let n = d.to_string();
+            catalog.tr_args("{} d", &[Arg::Pos(&n)]).into_owned()
+        }
+    }
+}
+
+/// "now", "3 min", "2 h", "yesterday", "5 d": how long ago, for a row's right edge.
+pub fn ago(now: u64, at: u64) -> String {
+    ago_in(now, at, &crate::i18n::Catalog::default())
 }
 
 #[cfg(test)]
@@ -170,6 +207,37 @@ mod tests {
         assert_eq!(ago(100 + 90_000, 100), "yesterday");
         assert_eq!(ago(100 + 5 * 86_400, 100), "5 d");
         assert_eq!(ago(5, 100), "now");
+    }
+
+    #[test]
+    fn relative_age_boundaries_preserve_english_and_localize_korean_and_overrides() {
+        let cases = [
+            (0u64, "now", "지금"),
+            (44, "now", "지금"),
+            (45, "1 min", "1분 전"),
+            (89, "1 min", "1분 전"),
+            (90, "2 min", "2분 전"),
+            (3599, "60 min", "60분 전"),
+            (3600, "1 h", "1시간 전"),
+            (86_399, "23 h", "23시간 전"),
+            (86_400, "yesterday", "어제"),
+            (172_799, "yesterday", "어제"),
+            (172_800, "2 d", "2일 전"),
+        ];
+        let en = crate::i18n::Catalog::default();
+        let ko = crate::i18n::builtin_for("ko-KR").unwrap();
+        for (delta, expected_en, expected_ko) in cases {
+            assert_eq!(ago(1000 + delta, 1000), expected_en, "delta={delta}");
+            assert_eq!(ago_in(1000 + delta, 1000, &en), expected_en, "delta={delta}");
+            assert_eq!(ago_in(1000 + delta, 1000, &ko), expected_ko, "delta={delta}");
+        }
+
+        let mut overridden = ko.clone();
+        overridden.merge(crate::i18n::Catalog::from_toml(r#""now" = "방금"
+"{} min" = "{}분""#).unwrap());
+        assert_eq!(ago_in(1000, 1000, &overridden), "방금");
+        assert_eq!(ago_in(1120, 1000, &overridden), "2분");
+        assert_eq!(ago_in(1000 + 86_400, 1000, &overridden), "어제");
     }
 
     #[test]
