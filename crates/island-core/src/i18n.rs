@@ -25,6 +25,7 @@ const BUILTIN_ZH_CN: &str = include_str!("../i18n/zh-CN.toml");
 const BUILTIN_FR: &str = include_str!("../i18n/fr.toml");
 const BUILTIN_TR: &str = include_str!("../i18n/tr.toml");
 const BUILTIN_VI: &str = include_str!("../i18n/vi.toml");
+const BUILTIN_KO: &str = include_str!("../i18n/ko.toml");
 
 /// The language file a locale code (what rustyfiles passes as `--lang`: "fr-FR", "zh-CN", "tr", "de-DE", ...) is read from:
 /// the part before the dash, lower case, with every Chinese locale on `zh-CN`. `"system"`/empty is not a locale (see `code_for_langid`).
@@ -45,6 +46,7 @@ pub fn builtin_for(code: &str) -> Option<Catalog> {
         "fr" => BUILTIN_FR,
         "tr" => BUILTIN_TR,
         "vi" => BUILTIN_VI,
+        "ko" => BUILTIN_KO,
         _ => return None,
     };
     Some(Catalog::from_toml(text).unwrap_or_default())
@@ -354,6 +356,9 @@ mod tests {
         assert_eq!(file_stem("vi-VN"), "vi");
         assert_eq!(code_for_langid(0x042a), "vi");
         assert!(builtin_for("vi-VN").is_some_and(|c| c.tr("Today") == "Hôm nay"));
+        assert_eq!(file_stem("ko-KR"), "ko");
+        assert_eq!(code_for_langid(0x0412), "ko");
+        assert!(builtin_for("ko-KR").is_some_and(|c| c.tr("Today") == "오늘"));
         assert!(builtin_for("de-DE").is_none());
     }
 
