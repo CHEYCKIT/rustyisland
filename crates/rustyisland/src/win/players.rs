@@ -15,7 +15,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, WM_APPCOMMAND, WS_EX_TOOLWINDOW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SendNotifyMessageW, WM_APPCOMMAND, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, Interface, PWSTR};
 
@@ -218,7 +218,7 @@ pub fn scan(gsmtc_apps: &[String]) -> Vec<Detected> {
     out
 }
 
-/// Sends a media transport command asynchronously via `WM_APPCOMMAND` so a hung player can never block the media thread.
+/// Sends a media transport command via `SendNotifyMessageW` (`WM_APPCOMMAND`): non-blocking across processes, and routed through `WndProc` rather than the posted queue (avoids VLC Qt #30070 crash on posted `WM_APPCOMMAND`).
 pub fn send_command(hwnd: HWND, cmd: Transport) {
     let app_cmd = match cmd {
         Transport::Toggle => APPCOMMAND_MEDIA_PLAY_PAUSE,
@@ -228,6 +228,6 @@ pub fn send_command(hwnd: HWND, cmd: Transport) {
     };
     let lparam = LPARAM(app_cmd << 16);
     unsafe {
-        let _ = PostMessageW(Some(hwnd), WM_APPCOMMAND, WPARAM(hwnd.0 as usize), lparam);
+        let _ = SendNotifyMessageW(hwnd, WM_APPCOMMAND, WPARAM(hwnd.0 as usize), lparam);
     }
 }
