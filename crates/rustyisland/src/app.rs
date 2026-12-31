@@ -33,7 +33,7 @@ use island_core::marquee::{self, Marquee};
 use island_core::media::{self, AppFilter, AutoPause};
 use island_core::motion::{Anim, Spring};
 use island_core::notifications::{Feed, Notif, RelativeAge, is_own, own_id, relative_age};
-use island_core::settings::{Backdrop, ClipLayout, FilterMode, IdleNotch, Monitor, ProgressStyle, Settings, Style, TimerView, VisualizerStyle};
+use island_core::settings::{Backdrop, ClipLayout, FilterMode, IdleMode, IdleNotch, Monitor, ProgressStyle, Settings, Style, TimerView, VisualizerStyle};
 use island_core::shelf::{self, Shelf};
 use island_core::waveform::{self, BeatDetector};
 use island_core::stopwatch::{self, Stopwatch};
@@ -274,18 +274,20 @@ fn seek_frac_for_style(b: &Bounds<Pixels>, x: Pixels, style: ProgressStyle, scal
     idx / (count - 1) as f32
 }
 
-/// Set when rustyfiles is a portable copy: the island then keeps its files in the add-on's own folder inside it.
+/// Set when rustyfiles is a portable copy: the island then keeps its files in `<data>\rustyisland` outside the add-on folder.
 pub fn portable() -> Option<&'static island_core::portable::Portable> {
     static P: std::sync::OnceLock<Option<island_core::portable::Portable>> = std::sync::OnceLock::new();
     P.get_or_init(|| {
         let exe = std::env::current_exe().ok()?;
         let cfg = std::env::var_os("RUSTYFILES_CONFIG_DIR").filter(|d| !d.is_empty()).map(PathBuf::from);
-        island_core::portable::detect(&exe, cfg.as_deref(), &|p| p.is_file())
+        let p = island_core::portable::detect(&exe, cfg.as_deref(), &|p| p.is_file())?;
+        island_core::portable::migrate_legacy(&p);
+        Some(p)
     })
     .as_ref()
 }
 
-/// The island's data folder: `%APPDATA%\rustyisland`, or the add-on's own folder in a portable copy.
+/// The island's data folder: `%APPDATA%\rustyisland`, or `<data>\rustyisland` in a portable copy.
 pub fn data_dir() -> Option<PathBuf> {
     if let Some(p) = portable() {
         return Some(p.own.clone());
@@ -1407,7 +1409,8 @@ impl IslandView {
                 || self.timer_done_reveal(now)
                 || self.open.value(now) > 0.005
                 || self.peek.value(now) > 0.005
-                || (self.island.hidden_soft() && (self.mini.value(now) > 0.005 || self.osd_anim.value(now) > 0.005));
+                || (self.island.hidden_soft() && self.mini.value(now) > 0.005)
+                || (self.island.hidden() && self.osd_anim.value(now) > 0.005);
             if wanted {
                 if let Some(h) = self.hwnd {
                     win::window::set_concealed(h, false);
@@ -1471,7 +1474,7 @@ impl IslandView {
             && !self.island.revealed()
             && self.island.mode() != Mode::Peek
             && !self.mini_flash_reveal(now)
-            && !self.osd_reveal(now)
+            && !(self.osd_reveal(now) && !self.island.hidden_by_fullscreen())
             && !self.timer_done_reveal(now);
         // The mini notch opens from the same thin strip as the hidden one; once the pointer is in, its whole body counts.
         let strip_only = hidden_now || (self.island.mode() == Mode::Closed && !self.island.pointer_inside());
@@ -1600,6 +1603,11 @@ impl IslandView {
         let osd_to = if self.osd_active(now) { 1.0 } else { 0.0 };
         if self.osd_anim.target() != osd_to {
             self.osd_anim.retarget(now, osd_to, Spring::SNAP);
+            if osd_to > 0.5 && self.island.hidden_by_fullscreen() {
+                if let Some(h) = self.hwnd {
+                    win::window::force_topmost(h);
+                }
+            }
             changed = true;
         }
         let play_to = if self.current_row().is_some_and(|r| r.playing) { 1.0 } else { 0.0 };
@@ -1747,7 +1755,7 @@ impl IslandView {
                         self.volume = level;
                         self.muted = muted;
                     }
-                    if external && !self.island.hidden_by_fullscreen() && self.osd_here() {
+                    if external && self.osd_here() {
                         let mute_toggled = muted != prev_muted && (level - prev_level).abs() < 0.005;
                         if mute_toggled {
                             self.osd_kind = Some(OsdKind::Toggle {
@@ -1770,7 +1778,7 @@ impl IslandView {
                     }
                 }
                 Event::Brightness(level) => {
-                    if !self.island.hidden_by_fullscreen() && self.osd_here() {
+                    if self.osd_here() {
                         let was_osd = self.osd_active(now);
                         self.osd_kind = Some(OsdKind::Brightness);
                         self.osd_until = now + 2.2;
@@ -1795,14 +1803,14 @@ impl IslandView {
                     .next();
                     self.lock_keys = keys;
                     if let Some((key, on)) = changed {
-                        if !self.island.hidden_by_fullscreen() && self.osd_here() {
+                        if self.osd_here() {
                             self.osd_kind = Some(OsdKind::LockKey { key, on });
                             self.osd_until = now + 2.2;
                         }
                     }
                 }
                 Event::FnLock(state) => {
-                    if !self.island.hidden_by_fullscreen() && self.osd_here() {
+                    if self.osd_here() {
                         self.osd_kind = Some(OsdKind::Toggle {
                             icon: "icons/keyboard.svg",
                             label: self.tr("Fn Lock"),
@@ -1831,7 +1839,7 @@ impl IslandView {
                     }
                     self.prune_imgs();
                     if let Some(n) = notice {
-                        if !self.island.hidden_by_fullscreen() && self.osd_here() {
+                        if self.osd_here() {
                             self.osd_kind = Some(match n {
                                 win::mic::MicNotice::MicMute(muted) => OsdKind::Toggle {
                                     icon: if muted { "icons/mic-off.svg" } else { "icons/mic.svg" },
@@ -1922,11 +1930,9 @@ impl IslandView {
                     }
                     if self.island.hidden_by_fullscreen() {
                         self.mini_flash = 0.0;
-                        self.osd_until = 0.0;
                         self.timer_done_until = 0.0;
                         self.mini = Anim::new(0.0, Spring::SNAP);
                         self.reveal = Anim::new(0.0, Spring::OPEN);
-                        self.osd_anim = Anim::new(0.0, Spring::SNAP);
                     }
                     // also when the island is held over a full-screen program that just took the foreground back (#24)
                     if (was_fs || cover == Cover::FullScreen)
@@ -2348,11 +2354,10 @@ impl IslandView {
         now < self.osd_until
             && self.osd_kind.is_some()
             && self.island.mode() == Mode::Closed
-            && !self.island.hidden_by_fullscreen()
     }
 
     fn osd_reveal(&self, now: f64) -> bool {
-        self.osd_active(now) && self.island.hidden_soft()
+        self.osd_active(now) && self.island.hidden()
     }
 
     fn music_mini_active(&self, now: f64) -> bool {
@@ -2362,7 +2367,11 @@ impl IslandView {
         if self.island.hidden() {
             return self.mini_flash_reveal(now);
         }
-        r.playing || (self.settings.mini_on_change && now < self.mini_flash)
+        let flash = self.settings.mini_on_change && now < self.mini_flash;
+        match self.settings.idle_mode {
+            IdleMode::Off => r.playing || flash,
+            IdleMode::Music | IdleMode::Always => flash,
+        }
     }
 
     fn mini_flash_reveal(&self, now: f64) -> bool {
@@ -2373,7 +2382,17 @@ impl IslandView {
     }
 
     fn timer_done_reveal(&self, now: f64) -> bool {
-        now < self.timer_done_until && self.island.hidden_soft()
+        now < self.timer_done_until
+            && self.settings.idle_mode != IdleMode::Always
+            && self.island.hidden_soft()
+    }
+
+    fn timer_mini_active(&self) -> bool {
+        self.settings.idle_mode != IdleMode::Always && self.countdown().is_some()
+    }
+
+    fn calendar_mini_active(&self) -> bool {
+        self.settings.idle_mode != IdleMode::Always && self.upcoming_event().is_some()
     }
 
     fn mini_active(&self, now: f64) -> bool {
@@ -2381,9 +2400,9 @@ impl IslandView {
             return self.mini_flash_reveal(now) || self.timer_done_reveal(now);
         }
         self.music_mini_active(now)
-            || now < self.timer_done_until
-            || self.countdown().is_some()
-            || self.upcoming_event().is_some()
+            || (self.settings.idle_mode != IdleMode::Always && now < self.timer_done_until)
+            || self.timer_mini_active()
+            || self.calendar_mini_active()
     }
 
     /// The running countdown the closed notch shows: the focus session first, else the timer.
@@ -2611,12 +2630,11 @@ impl IslandView {
             l.closed = RectF::new(w.x - l.window.x, w.y - l.window.y, w.w, w.h);
             if !self.island.hidden_soft() {
                 l.mini = l.closed;
-                l.osd = l.closed;
             }
         }
         let target_mini = if !self.music_mini_active(now)
-            && now >= self.timer_done_until
-            && self.countdown().is_some()
+            && !(self.settings.idle_mode != IdleMode::Always && now < self.timer_done_until)
+            && self.timer_mini_active()
         {
             let k = l.scale;
             let mw = (geometry::TIMER_MINI_SIZE.0 * k).round();
@@ -4552,19 +4570,30 @@ impl IslandView {
             );
 
         let hover_tip = self.seek_hover.filter(|_| dur > 0.0).map(|f| {
+            let label = media::clock(f as f64 * dur);
+            let tip_w = (label.len() as f32 * 7.0 + 12.0) * k;
+            let track_w = f32::from(self.seek_b.get().size.width);
+            let tip_x = if track_w > tip_w {
+                (f * track_w - tip_w * 0.5).clamp(0.0, track_w - tip_w)
+            } else {
+                0.0
+            };
             div()
                 .absolute()
                 .top(px(-22.0 * k))
-                .left(relative(f))
-                .ml(px(-16.0 * k))
-                .px(px(6.0 * k))
+                .left(px(tip_x))
+                .w(px(tip_w))
+                .flex()
+                .items_center()
+                .justify_center()
                 .py(px(1.5 * k))
                 .rounded(px(6.0 * k))
                 .bg(rgba(0xfafafaf2))
                 .text_color(rgb(0x111114))
                 .font_family(self.mono_font.clone())
                 .text_size(px(10.5 * k))
-                .child(media::clock(f as f64 * dur))
+                .whitespace_nowrap()
+                .child(label)
         });
 
         let open_music = self.island.mode() == Mode::Open && self.island.tab() == Tab::Music;
@@ -5860,19 +5889,45 @@ impl IslandView {
             ))
             .child(divider(k, sep))
             .child(self.toggle(
-                "t-full",
-                self.tr("Hide in full screen"),
-                s.hide_on_fullscreen,
+                "t-hide",
+                format!(
+                    "{}: {}",
+                    self.tr("Hide"),
+                    match (s.hide_on_fullscreen, s.hide_on_maximized) {
+                        (true, false) => self.tr("Fullscreen"),
+                        (false, true) => self.tr("Maximized"),
+                        (true, true) => self.tr("Both"),
+                        (false, false) => self.tr("Off"),
+                    }
+                ),
+                s.hide_on_fullscreen || s.hide_on_maximized,
                 cx,
-                |s| s.hide_on_fullscreen = !s.hide_on_fullscreen,
+                |s| {
+                    let (fs, max) = match (s.hide_on_fullscreen, s.hide_on_maximized) {
+                        (true, false) => (false, true),
+                        (false, true) => (true, true),
+                        (true, true) => (false, false),
+                        (false, false) => (true, false),
+                    };
+                    s.hide_on_fullscreen = fs;
+                    s.hide_on_maximized = max;
+                },
             ))
             .child(divider(k, sep))
             .child(self.toggle(
-                "t-max",
-                self.tr("Hide when maximized"),
-                s.hide_on_maximized,
+                "t-idle-mode",
+                format!(
+                    "{}: {}",
+                    self.tr("Idle"),
+                    match s.idle_mode {
+                        IdleMode::Always => self.tr("Always"),
+                        IdleMode::Music => self.tr("Music"),
+                        IdleMode::Off => self.tr("Off"),
+                    }
+                ),
+                s.idle_mode != IdleMode::Off,
                 cx,
-                |s| s.hide_on_maximized = !s.hide_on_maximized,
+                |s| s.idle_mode = s.idle_mode.next(),
             ))
             .child(divider(k, sep))
             .child(self.toggle(
@@ -8431,7 +8486,8 @@ impl Render for IslandView {
         let flash_shown = self.mini_flash_reveal(now)
             || self.osd_reveal(now)
             || self.timer_done_reveal(now)
-            || (self.island.hidden_soft() && (mini_v > 0.005 || osd_v > 0.005));
+            || (self.island.hidden_soft() && mini_v > 0.005)
+            || (self.island.hidden() && osd_v > 0.005);
         // Stay rendered until closing animation finishes so hiding retracts smoothly into the top edge.
         let tucked_over_max = self.island.tucked() && !self.island.hidden_by_fullscreen();
         let shown_now = self.island.visible() || tucked_over_max || p > 0.005 || peek_v > 0.005 || flash_shown;
@@ -8643,15 +8699,17 @@ impl Render for IslandView {
             let mini_alpha = ((mini_v - 0.45) / 0.45).clamp(0.0, 1.0)
                 * (1.0 - tuck_v * 2.0).clamp(0.0, 1.0)
                 * rev_alpha;
-            let content = if now < self.timer_done_until {
+            let content = if self.settings.idle_mode != IdleMode::Always && now < self.timer_done_until {
                 self.timer_done_content(cx).into_any_element()
             } else if self.music_mini_active(now) {
                 self.mini_content(now, window, true, cx).into_any_element()
-            } else if let Some(t) = self.countdown() {
+            } else if let Some(t) = self.countdown().filter(|_| self.settings.idle_mode != IdleMode::Always) {
                 self.timer_mini_content(t, now).into_any_element()
-            } else if let Some(ev) = self.upcoming_event() {
+            } else if let Some(ev) = self.upcoming_event().filter(|_| self.settings.idle_mode != IdleMode::Always) {
                 self.upcoming_mini_content(&ev, window, true, cx)
                     .into_any_element()
+            } else if self.current_row().is_some() {
+                self.mini_content(now, window, true, cx).into_any_element()
             } else {
                 div().into_any_element()
             };

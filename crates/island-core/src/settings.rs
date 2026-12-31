@@ -202,6 +202,29 @@ impl VisualizerStyle {
     }
 }
 
+/// Keeps the closed island in its idle state instead of expanding into mini-bars.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IdleMode {
+    /// Show mini-bars normally (music, timers, upcoming calendar events).
+    #[default]
+    Off,
+    /// Stay idle for music, timers, and calendar events (still flashes on new song if `mini_on_change` is on).
+    Always,
+    /// Stay idle only for music playback (still flashes on new song if `mini_on_change` is on).
+    Music,
+}
+
+impl IdleMode {
+    pub fn next(self) -> Self {
+        match self {
+            IdleMode::Off => IdleMode::Always,
+            IdleMode::Always => IdleMode::Music,
+            IdleMode::Music => IdleMode::Off,
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -231,6 +254,8 @@ pub struct Settings {
     /// Keeps the closed island on screen even over full-screen programs and maximized windows (the opposite of the two hide
     /// switches and of "Always hide", which it overrides).
     pub always_show: bool,
+    /// Keeps the closed island idle even while music (or timers/calendar) are active.
+    pub idle_mode: IdleMode,
     /// Legacy setting retained for backward-compatible TOML deserialization (tabs are always shown).
     #[serde(default = "default_true", skip_serializing)]
     pub notifications: bool,
@@ -299,6 +324,7 @@ impl Default for Settings {
             hide_on_maximized: false,
             always_hide: false,
             always_show: false,
+            idle_mode: IdleMode::Off,
             notifications: true,
             notification_seconds: 5,
             music: true,
@@ -550,6 +576,18 @@ mod tests {
         assert!(!Settings::default().always_hide);
         let s = Settings { always_hide: true, ..Settings::default() };
         assert!(Settings::parse(&s.to_toml()).unwrap().always_hide);
+    }
+
+    #[test]
+    fn idle_mode_variants_round_trip_and_cycle() {
+        assert_eq!(Settings::default().idle_mode, IdleMode::Off);
+        assert_eq!(IdleMode::Off.next(), IdleMode::Always);
+        assert_eq!(IdleMode::Always.next(), IdleMode::Music);
+        assert_eq!(IdleMode::Music.next(), IdleMode::Off);
+        for mode in [IdleMode::Off, IdleMode::Always, IdleMode::Music] {
+            let s = Settings { idle_mode: mode, ..Settings::default() };
+            assert_eq!(Settings::parse(&s.to_toml()).unwrap().idle_mode, mode);
+        }
     }
 
     #[test]
