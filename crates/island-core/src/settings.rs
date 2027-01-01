@@ -312,6 +312,9 @@ pub struct Settings {
     pub rusty_theme: bool,
     /// Main tabs hidden from the tab bar by key (`music`, `calendar`, `timer`, `notifications`, `clipboard`, `shelf`, `devices`).
     pub hidden_tabs: Vec<String>,
+    /// Optional default main tab key (`music`, `calendar`, ...); closing the island resets back to this tab for the next hover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_tab: Option<String>,
 }
 
 impl Default for Settings {
@@ -355,6 +358,7 @@ impl Default for Settings {
             reduce_motion: false,
             rusty_theme: false,
             hidden_tabs: Vec::new(),
+            default_tab: None,
         }
     }
 }
@@ -397,6 +401,14 @@ impl Settings {
         }
         if kept.len() >= Self::ALL_MAIN_TABS.len() {
             kept.clear();
+        }
+        self.default_tab = self
+            .default_tab
+            .as_deref()
+            .map(|k| k.trim().to_lowercase())
+            .filter(|k| Self::ALL_MAIN_TABS.iter().any(|&t| Self::tab_key(t) == Some(k.as_str())));
+        if let Some(def) = &self.default_tab {
+            kept.retain(|h| h != def);
         }
         self.hidden_tabs = kept;
         self
@@ -464,6 +476,24 @@ impl Settings {
         }
     }
 
+    pub fn tab_from_key(key: &str) -> Option<crate::state::Tab> {
+        let norm = key.trim().to_lowercase();
+        Self::ALL_MAIN_TABS
+            .iter()
+            .copied()
+            .find(|&t| Self::tab_key(t) == Some(norm.as_str()))
+    }
+
+    /// The configured default main tab, if set and enabled.
+    pub fn default_tab(&self) -> Option<crate::state::Tab> {
+        let tab = self.default_tab.as_deref().and_then(Self::tab_from_key)?;
+        self.tab_shown(tab).then_some(tab)
+    }
+
+    pub fn is_default_tab(&self, tab: crate::state::Tab) -> bool {
+        self.default_tab() == Some(tab)
+    }
+
     /// Whether `tab` is currently shown in the tab bar (`Tab::Settings` is always shown).
     pub fn tab_shown(&self, tab: crate::state::Tab) -> bool {
         match Self::tab_key(tab) {
@@ -472,13 +502,22 @@ impl Settings {
         }
     }
 
-    /// Toggles visibility of a main tab (#49). Never hides `Settings` or the last visible main tab.
+    /// Triple-cycles a main tab: `Off -> On -> Default -> Off` (never hides `Settings` or the last visible main tab;
+    /// if the last visible main tab is `Default`, cycling drops it back to `On`). Only one tab can be `Default`.
     pub fn toggle_tab(&mut self, tab: crate::state::Tab) {
         let Some(key) = Self::tab_key(tab) else { return };
         if let Some(i) = self.hidden_tabs.iter().position(|h| h == key) {
+            // Off -> On
             self.hidden_tabs.remove(i);
-        } else if self.tabs().len() > 1 {
-            self.hidden_tabs.push(key.to_string());
+        } else if self.default_tab.as_deref() == Some(key) {
+            // Default -> Off (or On if this is the last visible main tab)
+            self.default_tab = None;
+            if self.tabs().len() > 1 {
+                self.hidden_tabs.push(key.to_string());
+            }
+        } else {
+            // On -> Default (exclusively)
+            self.default_tab = Some(key.to_string());
         }
     }
 
@@ -687,26 +726,64 @@ fullscreen_osd = false
         use crate::state::Tab;
         let mut s = Settings::default();
         assert_eq!(s.tabs().len(), Settings::ALL_MAIN_TABS.len());
+        assert_eq!(s.default_tab(), None);
 
         s.toggle_tab(Tab::Settings);
         assert!(s.tab_shown(Tab::Settings));
+        assert_eq!(s.default_tab(), None);
 
+        // On -> Default -> Off -> On
         s.toggle_tab(Tab::Clipboard);
+        assert!(s.tab_shown(Tab::Clipboard));
+        assert_eq!(s.default_tab(), Some(Tab::Clipboard));
+
+        // Selecting another tab as Default replaces the previous Default exclusively
+        s.toggle_tab(Tab::Calendar);
+        assert_eq!(s.default_tab(), Some(Tab::Calendar));
+        assert!(!s.is_default_tab(Tab::Clipboard));
+        assert!(s.tab_shown(Tab::Clipboard));
+
+        // Default -> Off
+        s.toggle_tab(Tab::Calendar);
+        assert!(!s.tab_shown(Tab::Calendar));
+        assert_eq!(s.default_tab(), None);
+
+        // Hide Shelf (On -> Default -> Off)
         s.toggle_tab(Tab::Shelf);
-        assert!(!s.tab_shown(Tab::Clipboard));
+        s.toggle_tab(Tab::Shelf);
         assert!(!s.tab_shown(Tab::Shelf));
         assert_eq!(s.tabs().len(), Settings::ALL_MAIN_TABS.len() - 2);
 
+        // Re-enabling a hidden tab (Off -> On) does not disturb an existing Default
+        s.toggle_tab(Tab::Music);
+        assert_eq!(s.default_tab(), Some(Tab::Music));
+        s.toggle_tab(Tab::Shelf);
+        assert!(s.tab_shown(Tab::Shelf));
+        assert_eq!(s.default_tab(), Some(Tab::Music));
+
         let parsed = Settings::parse(&s.to_toml()).unwrap();
         assert_eq!(parsed.hidden_tabs, s.hidden_tabs);
+        assert_eq!(parsed.default_tab, s.default_tab);
+        assert_eq!(parsed.default_tab(), Some(Tab::Music));
         assert_eq!(parsed.tabs(), s.tabs());
 
-        // Cannot hide the last remaining main tab
+        // Hand-edited TOML with default_tab also in hidden_tabs keeps the default tab enabled
+        let hand = Settings::parse(r#"hidden_tabs = ["timer"]
+default_tab = "timer"
+"#).unwrap();
+        assert!(hand.tab_shown(Tab::Timer));
+        assert_eq!(hand.default_tab(), Some(Tab::Timer));
+
+        // Cannot hide the last remaining main tab (Default drops back to On)
         for tab in Settings::ALL_MAIN_TABS {
             if s.tab_shown(tab) {
                 s.toggle_tab(tab);
+                if s.tab_shown(tab) {
+                    s.toggle_tab(tab);
+                }
             }
         }
         assert_eq!(s.tabs().len(), 1);
+        assert_eq!(s.default_tab(), None);
     }
 }

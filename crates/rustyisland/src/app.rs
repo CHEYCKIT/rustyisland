@@ -852,6 +852,10 @@ struct IslandView {
     last_seek_tap: Option<(bool, Instant)>,
     /// Tracks prior hidden state so returning from hidden snaps straight into the mini bar (#65).
     was_hidden: bool,
+    /// Tracks whether the island was open on the previous tick so closing arms default-tab reset.
+    was_open: bool,
+    /// Reset back to `settings.default_tab()` once the close animation fades out (or on next normal reopen).
+    pending_default_tab: bool,
     notif_scroll: ScrollHandle,
     device_scroll: ScrollHandle,
     clip_scroll: ScrollHandle,
@@ -1020,6 +1024,9 @@ impl IslandView {
         let mut tabs = settings.tabs();
         tabs.push(Tab::Settings);
         island.set_available(&tabs);
+        if let Some(def) = settings.default_tab() {
+            island.select_tab(def);
+        }
 
         // The watcher threads run once for the whole app and broadcast to every view; this view
         // subscribes its own channel and keeps a private one for its menu and monitor cover.
@@ -1118,6 +1125,7 @@ impl IslandView {
         let owner = Self::owner_for(owner_pid, &settings);
         let blur_init = if settings.music_blur { 1.0 } else { 0.0 };
         let (rusty_look, rusty_look_mtime) = read_rusty_look();
+        let init_tab = island.tab();
         let mut this = IslandView {
             island,
             layout,
@@ -1146,7 +1154,7 @@ impl IslandView {
             reveal: Anim::new(1.0, Spring::OPEN),
             tuck: Anim::new(0.0, Spring::CLOSE),
             oh: Anim::new(
-                geometry::open_height(Tab::Music, 1) as f64 * k,
+                geometry::open_height(init_tab, 1) as f64 * k,
                 Spring::OPEN,
             ),
             animating: false,
@@ -1201,6 +1209,8 @@ impl IslandView {
             drag_seek: None,
             last_seek_tap: None,
             was_hidden: false,
+            was_open: false,
+            pending_default_tab: false,
             notif_scroll: ScrollHandle::new(),
             device_scroll: ScrollHandle::new(),
             clip_scroll: ScrollHandle::new(),
@@ -1394,8 +1404,13 @@ impl IslandView {
 
         // Another topmost window (an OSD, a tooltip, another app's overlay) can land above the island and stay
         // there — nothing tells us it happened, so while the island is on screen re-assert topmost every 2 s.
-        // Not while our own context menu is up or tucked into mini mode.
-        if self.island.visible() && !self.menu_open && !self.island.tucked() && now - self.last_topmost > 2.0 {
+        // Not while our own context menu is up, tucked into mini mode, or concealed.
+        if self.island.visible()
+            && !win::window::is_concealed()
+            && !self.menu_open
+            && !self.island.tucked()
+            && now - self.last_topmost > 2.0
+        {
             self.last_topmost = now;
             if let Some(h) = self.hwnd {
                 win::window::ensure_topmost(h);
@@ -1404,14 +1419,13 @@ impl IslandView {
 
         // The window was taken out of the window list while nothing is drawn (#35): bring it back before anything is due.
         if win::window::is_concealed() {
-            let wanted = self.island.visible()
-                || self.mini_flash_reveal(now)
-                || self.osd_reveal(now)
-                || self.timer_done_reveal(now)
-                || self.open.value(now) > 0.005
-                || self.peek.value(now) > 0.005
-                || (self.island.hidden_soft() && self.mini.value(now) > 0.005)
-                || (self.island.hidden() && self.osd_anim.value(now) > 0.005);
+            let wanted = self.should_show(
+                now,
+                self.open.value(now) as f32,
+                self.peek.value(now) as f32,
+                self.mini.value(now) as f32,
+                self.osd_anim.value(now) as f32,
+            );
             if wanted {
                 if let Some(h) = self.hwnd {
                     win::window::set_concealed(h, false);
@@ -1426,7 +1440,7 @@ impl IslandView {
 
         // The stored shape is the only thing a click can land outside of (#23); re-assert it every 5 s
         // while on screen in case anything else has touched the window's GDI region in the meantime.
-        if self.island.visible() && now - self.last_region > 5.0 {
+        if self.island.visible() && !win::window::is_concealed() && now - self.last_region > 5.0 {
             self.last_region = now;
             if let Some((h, key)) = self.region_target(now) {
                 self.region = key;
@@ -1521,6 +1535,27 @@ impl IslandView {
         let shelf_busy = self.shelf_press.is_some() || win::shelf::is_dragging();
         self.island.pointer(now, inside || self.menu_open || shelf_busy);
         self.island.tick(now);
+        if self.was_open && self.island.mode() == Mode::Closed {
+            self.pending_default_tab = true;
+        }
+        if mode_before == Mode::Closed && self.island.mode() == Mode::Open && self.pending_default_tab {
+            self.pending_default_tab = false;
+            if let Some(def) = self.settings.default_tab() {
+                self.island.select_tab(def);
+                changed = true;
+            }
+        } else if mode_before == Mode::Peek && self.island.mode() == Mode::Open {
+            self.pending_default_tab = false;
+        }
+        if self.island.mode() == Mode::Closed && self.pending_default_tab && self.open.value(now) < 0.45 {
+            self.pending_default_tab = false;
+            if let Some(def) = self.settings.default_tab() {
+                self.island.select_tab(def);
+                let oh_to = (self.open_height_now() * self.layout.scale) as f64;
+                self.oh = Anim::new(oh_to, Spring::OPEN);
+            }
+        }
+        self.was_open = self.island.mode() == Mode::Open;
         if (inside && !was_inside) || mode_before != self.island.mode() {
             self.glass.wake();
         }
@@ -1638,6 +1673,25 @@ impl IslandView {
         if (self.oh.target() - oh_to).abs() > 0.5 {
             self.oh.retarget(now, oh_to, Spring::OPEN);
             changed = true;
+        }
+
+        if win::window::is_concealed()
+            && self.should_show(
+                now,
+                self.open.value(now) as f32,
+                self.peek.value(now) as f32,
+                self.mini.value(now) as f32,
+                self.osd_anim.value(now) as f32,
+            )
+        {
+            if let Some(h) = self.hwnd {
+                win::window::set_concealed(h, false);
+                win::window::force_topmost(h);
+                self.glass.shown();
+                self.glass.wake();
+                self.region = [i32::MIN; 7];
+                changed = true;
+            }
         }
 
         let scrolling = self.mq_active.replace(false);
@@ -1878,9 +1932,11 @@ impl IslandView {
                     self.menu_open = false;
                     match choice {
                         Some(1) => {
+                            self.pending_default_tab = false;
                             self.island.pointer(now, true);
                             self.island.click(now);
                             self.island.select_tab(Tab::Settings);
+                            self.was_open = true;
                         }
                         Some(2) => self.island.toggle_pin(now),
                         Some(3) => cx.quit(),
@@ -2072,8 +2128,10 @@ impl IslandView {
                 }
                 Event::OpenSettings => {
                     if self.is_primary {
+                        self.pending_default_tab = false;
                         self.island.select_tab(Tab::Settings);
                         self.island.reveal_and_open();
+                        self.was_open = true;
                         if let Some(h) = self.hwnd {
                             win::window::force_topmost(h);
                         }
@@ -2453,9 +2511,11 @@ impl IslandView {
         if self.tuck.target() != 0.0 {
             self.tuck.retarget(self.now(), 0.0, Spring::OPEN);
         }
+        self.pending_default_tab = false;
         self.island.pointer(self.now(), true);
         self.island.select_tab(Tab::Shelf);
         self.island.reveal_and_open();
+        self.was_open = true;
         self.tx.send(Event::ShelfAdd(paths));
         cx.notify();
     }
@@ -2634,6 +2694,34 @@ impl IslandView {
         true
     }
 
+    /// True when the user turned Idle widgets Off (`Empty`), so no empty closed island should show at rest.
+    fn idle_empty(&self) -> bool {
+        self.settings.idle_widgets.is_empty() && self.settings.idle_notch == IdleNotch::Empty
+    }
+
+    /// True when the island has something to display on screen right now (or a retract animation is still running).
+    fn should_show(&self, now: f64, p: f32, peek_v: f32, mini_v: f32, osd_v: f32) -> bool {
+        let flash_shown = self.mini_flash_reveal(now)
+            || self.osd_reveal(now)
+            || self.timer_done_reveal(now)
+            || (self.island.hidden_soft() && mini_v > 0.005)
+            || (self.island.hidden() && osd_v > 0.005);
+        let tucked_over_max = self.island.tucked() && !self.island.hidden_by_fullscreen();
+        let base_visible = if self.idle_empty() {
+            self.island.mode() != Mode::Closed
+                || self.island.pinned()
+                || (self.island.visible()
+                    && (self.mini_active(now)
+                        || self.osd_active(now)
+                        || mini_v > 0.005
+                        || osd_v > 0.005
+                        || (!self.settings.open_on_hover && self.island.pointer_inside())))
+        } else {
+            self.island.visible()
+        };
+        base_visible || tucked_over_max || p > 0.005 || peek_v > 0.005 || flash_shown
+    }
+
     fn live(&self, now: f64, strip: bool) -> Layout {
         let mut l = self.layout;
         if self.settings.idle_info_active() {
@@ -2642,11 +2730,11 @@ impl IslandView {
             let ih = (geometry::INFO_IDLE_SIZE.1 * k).round();
             l.closed = RectF::new(((l.window.w - iw) / 2.0).round(), l.closed.y, iw, ih);
         }
-        if strip && self.island.hidden() {
-            // While hidden, closed/mini collapse to the thin top wake strip so reveal and hide animate smoothly out of y = 0.
+        if strip && (self.island.hidden() || self.idle_empty()) {
+            // While hidden (or with Idle widgets Off), closed collapses to the thin top wake strip so open/mini/osd/peek animate smoothly out of y = 0.
             let w = geometry::wake_zone(&l);
             l.closed = RectF::new(w.x - l.window.x, w.y - l.window.y, w.w, w.h);
-            if !self.island.hidden_soft() {
+            if self.island.hidden() && !self.island.hidden_soft() {
                 l.mini = l.closed;
             }
         }
@@ -5051,9 +5139,11 @@ impl IslandView {
                 self.timer.dismiss();
             }
             self.timer_done_until = 0.0;
+            self.pending_default_tab = false;
             self.edit(window, cx, |s| s.timer_view = view);
             self.island.select_tab(Tab::Timer);
             self.island.click(self.now());
+            self.was_open = true;
             cx.notify();
             return;
         }
@@ -6221,8 +6311,11 @@ impl IslandView {
                     .mr(px(2.0 * k))
                     .child(self.tr("Tabs")),
             );
+        let accent = self.accent();
+        let badge_fg = self.badge_fg();
         for tab in Settings::ALL_MAIN_TABS {
             let on = s.tab_shown(tab);
+            let is_default = s.is_default_tab(tab);
             let (id, path): (&'static str, SharedString) = match tab {
                 Tab::Music => ("vis-music", IconName::Music.path()),
                 Tab::Calendar => ("vis-calendar", IconName::Calendar.path()),
@@ -6233,16 +6326,42 @@ impl IslandView {
                 Tab::Devices => ("vis-devices", "icons/bluetooth.svg".into()),
                 Tab::Settings => continue,
             };
+            let bg = if is_default {
+                (accent << 8) | 0xff
+            } else if on {
+                p.chip_on_bg
+            } else {
+                p.chip_off_bg
+            };
+            let fg = if is_default {
+                badge_fg
+            } else if on {
+                p.chip_on_text
+            } else {
+                p.dim
+            };
             tab_icons = tab_icons.child(
                 div()
                     .id(id)
+                    .relative()
                     .px(px(7.0 * k))
                     .py(px(3.5 * k))
                     .rounded_md()
                     .cursor_pointer()
-                    .bg(rgba(if on { p.chip_on_bg } else { p.chip_off_bg }))
-                    .opacity(if on { 1.0 } else { 0.55 })
-                    .child(Self::icon(path, 12.5 * k, if on { p.chip_on_text } else { p.dim }))
+                    .bg(rgba(bg))
+                    .opacity(if on { 1.0 } else { 0.45 })
+                    .child(Self::icon(path, 12.5 * k, fg))
+                    .when(is_default, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(2.0 * k))
+                                .right(px(2.0 * k))
+                                .size(px(3.0 * k))
+                                .rounded_full()
+                                .bg(rgb(badge_fg)),
+                        )
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.edit(window, cx, |s| s.toggle_tab(tab));
                     })),
@@ -7992,9 +8111,11 @@ impl IslandView {
                     TimerView::Timer
                 };
                 this.edit(window, cx, |s| s.timer_view = view);
+                this.pending_default_tab = false;
                 this.timer_done_until = 0.0;
                 this.island.select_tab(Tab::Timer);
                 this.island.click(this.now());
+                this.was_open = true;
                 cx.stop_propagation();
                 cx.notify();
             }))
@@ -8574,14 +8695,8 @@ impl Render for IslandView {
             window.request_animation_frame();
         }
 
-        let flash_shown = self.mini_flash_reveal(now)
-            || self.osd_reveal(now)
-            || self.timer_done_reveal(now)
-            || (self.island.hidden_soft() && mini_v > 0.005)
-            || (self.island.hidden() && osd_v > 0.005);
-        // Stay rendered until closing animation finishes so hiding retracts smoothly into the top edge.
-        let tucked_over_max = self.island.tucked() && !self.island.hidden_by_fullscreen();
-        let shown_now = self.island.visible() || tucked_over_max || p > 0.005 || peek_v > 0.005 || flash_shown;
+        // Stay rendered until closing/retract animations finish so hiding retracts smoothly into the top edge.
+        let shown_now = self.should_show(now, p, peek_v, mini_v, osd_v);
         if !shown_now {
             if let Some(h) = self.hwnd {
                 if self.region[0] != -1 {
@@ -8682,6 +8797,8 @@ impl Render for IslandView {
                 let now = this.now();
                 let covered = this.island.hidden_by_fullscreen() || this.island.hidden_by_maximized();
                 if this.island.mode() == Mode::Open {
+                    this.pending_default_tab = true;
+                    this.was_open = false;
                     this.island.close();
                     this.mini_flash = now + 0.85;
                     this.mini.retarget(now, 1.0, Spring::OPEN);
@@ -8719,9 +8836,11 @@ impl Render for IslandView {
                         this.tuck.retarget(now, 0.0, Spring::OPEN);
                     }
                 }
+                this.pending_default_tab = false;
                 this.island.pointer(now, true);
                 this.island.select_tab(Tab::Shelf);
                 this.island.reveal_and_open();
+                this.was_open = true;
                 cx.notify();
             }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
@@ -8739,8 +8858,15 @@ impl Render for IslandView {
                     }
                 }
                 let now = this.now();
+                if this.island.mode() == Mode::Closed && this.pending_default_tab {
+                    this.pending_default_tab = false;
+                    if let Some(def) = this.settings.default_tab() {
+                        this.island.select_tab(def);
+                    }
+                }
                 this.island.pointer(now, true);
                 this.island.click(now);
+                this.was_open = this.island.mode() == Mode::Open;
                 cx.notify();
             }));
 
