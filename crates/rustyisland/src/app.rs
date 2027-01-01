@@ -1060,6 +1060,7 @@ impl IslandView {
             register_rusty_font(cx);
         }
         let rusty_font: SharedString = "Bricolage Grotesque".into();
+        win::sysinfo::set_metrics_enabled(settings.idle_info_active());
         let sysinfo = win::sysinfo::read_now();
         let lock_keys = win::lockkeys::read_now();
         let catalog = load_catalog();
@@ -1933,6 +1934,10 @@ impl IslandView {
                         self.timer_done_until = 0.0;
                         self.mini = Anim::new(0.0, Spring::SNAP);
                         self.reveal = Anim::new(0.0, Spring::OPEN);
+                        if !self.settings.fullscreen_osd || win::window::is_exclusive_d3d_fullscreen() {
+                            self.osd_until = 0.0;
+                            self.osd_anim = Anim::new(0.0, Spring::SNAP);
+                        }
                     }
                     // also when the island is held over a full-screen program that just took the foreground back (#24)
                     if (was_fs || cover == Cover::FullScreen)
@@ -2343,8 +2348,14 @@ impl IslandView {
         )
     }
 
-    /// The OSD (volume/brightness) shows only on the monitor the pointer is on.
+    /// The OSD (volume/brightness/lock/mic) shows only on the pointer's monitor, and never
+    /// over an exclusive D3D fullscreen game (or when `fullscreen_osd = false` in `settings.toml`).
     fn osd_here(&self) -> bool {
+        if self.island.hidden_by_fullscreen()
+            && (!self.settings.fullscreen_osd || win::window::is_exclusive_d3d_fullscreen())
+        {
+            return false;
+        }
         win::window::cursor()
             .map(|(x, y)| self.monitor.contains(x as f32 / self.scale, y as f32 / self.scale))
             .unwrap_or(true)
@@ -2354,6 +2365,7 @@ impl IslandView {
         now < self.osd_until
             && self.osd_kind.is_some()
             && self.island.mode() == Mode::Closed
+            && !(self.island.hidden_by_fullscreen() && !self.settings.fullscreen_osd)
     }
 
     fn osd_reveal(&self, now: f64) -> bool {
@@ -2624,6 +2636,12 @@ impl IslandView {
 
     fn live(&self, now: f64, strip: bool) -> Layout {
         let mut l = self.layout;
+        if self.settings.idle_info_active() {
+            let k = l.scale;
+            let iw = (geometry::INFO_IDLE_SIZE.0 * k).round();
+            let ih = (geometry::INFO_IDLE_SIZE.1 * k).round();
+            l.closed = RectF::new(((l.window.w - iw) / 2.0).round(), l.closed.y, iw, ih);
+        }
         if strip && self.island.hidden() {
             // While hidden, closed/mini collapse to the thin top wake strip so reveal and hide animate smoothly out of y = 0.
             let w = geometry::wake_zone(&l);
@@ -2823,6 +2841,9 @@ impl IslandView {
         }
         if !self.settings.mini_on_change && before.mini_on_change {
             self.mini_flash = 0.0;
+        }
+        if self.settings.idle_info_active() != before.idle_info_active() {
+            win::sysinfo::set_metrics_enabled(self.settings.idle_info_active());
         }
         if (self.settings.style, self.settings.size_percent, self.settings.pill_gap)
             != (before.style, before.size_percent, before.pill_gap)
@@ -6008,6 +6029,7 @@ impl IslandView {
             ("idle-batt", self.tr("Battery"), IdleNotch::Battery),
             ("idle-time", self.tr("Time"), IdleNotch::Time),
             ("idle-date", self.tr("Date"), IdleNotch::Date),
+            ("idle-info", self.tr("Info"), IdleNotch::Info),
         ] {
             let selected = if mode == IdleNotch::Empty {
                 s.idle_widgets.is_empty()
@@ -6016,7 +6038,8 @@ impl IslandView {
             };
             let capped = mode != IdleNotch::Empty
                 && !selected
-                && s.idle_widgets.len() >= island_core::settings::MAX_IDLE_WIDGETS;
+                && (s.idle_info_active()
+                    || (mode != IdleNotch::Info && s.idle_widgets.len() >= island_core::settings::MAX_IDLE_WIDGETS));
             let chip = self.chip_c(id, label, selected, cx, move |t, w, cx| {
                 if !capped {
                     t.edit(w, cx, |s| s.toggle_idle_widget(mode));
@@ -6105,36 +6128,33 @@ impl IslandView {
                     this.edit(window, cx, |s| s.progress_style = s.progress_style.next());
                 })),
         );
-        // At the row's right end: on when highlighted, like the choices beside it.
         let sound = s.notification_sound;
-        idle_controls = idle_controls.child(
-            div()
-                .id("notif-sound")
-                .flex_none()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(4.0 * k))
-                .px(px(6.0 * k))
-                .py(px(2.5 * k))
-                .rounded_md()
-                .cursor_pointer()
-                .bg(rgba(if sound { p.chip_on_bg } else { p.chip_off_bg }))
-                .child(Self::icon("icons/bell.svg", 11.0 * k, if sound { p.chip_on_text } else { p.text }))
-                .child(
-                    div()
-                        .text_size(px(10.5 * k))
-                        .text_color(rgb(if sound { p.chip_on_text } else { p.text }))
-                        .child(self.tr("Sound")),
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    // turning it on plays it once, so it is known before a notification arrives
-                    if !this.settings.notification_sound {
-                        win::sound::notification();
-                    }
-                    this.edit(window, cx, |s| s.notification_sound = !s.notification_sound);
-                })),
-        );
+        let sound_btn = div()
+            .id("notif-sound")
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0 * k))
+            .px(px(6.5 * k))
+            .py(px(3.0 * k))
+            .rounded_md()
+            .cursor_pointer()
+            .bg(rgba(if sound { p.chip_on_bg } else { p.chip_off_bg }))
+            .child(Self::icon("icons/bell.svg", 11.0 * k, if sound { p.chip_on_text } else { p.text }))
+            .child(
+                div()
+                    .text_size(px(10.5 * k))
+                    .text_color(rgb(if sound { p.chip_on_text } else { p.text }))
+                    .child(self.tr("Sound")),
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                // turning it on plays it once, so it is known before a notification arrives
+                if !this.settings.notification_sound {
+                    win::sound::notification();
+                }
+                this.edit(window, cx, |s| s.notification_sound = !s.notification_sound);
+            }));
         let idle_row = div()
             .w_full()
             .flex()
@@ -6189,13 +6209,11 @@ impl IslandView {
                 cx,
                 |t, w, cx| t.edit(w, cx, |s| s.style = Style::Pill),
             ));
-        let mut tabs_row = div()
-            .w_full()
+        let mut tab_icons = div()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(4.0 * k))
-
             .child(
                 div()
                     .text_size(px(11.0 * k))
@@ -6215,7 +6233,7 @@ impl IslandView {
                 Tab::Devices => ("vis-devices", "icons/bluetooth.svg".into()),
                 Tab::Settings => continue,
             };
-            tabs_row = tabs_row.child(
+            tab_icons = tab_icons.child(
                 div()
                     .id(id)
                     .px(px(7.0 * k))
@@ -6230,6 +6248,15 @@ impl IslandView {
                     })),
             );
         }
+        let tabs_row = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0 * k))
+            .child(tab_icons)
+            .child(sound_btn);
         let page = div()
             .flex()
             .flex_col()
@@ -8170,6 +8197,70 @@ impl IslandView {
                     .child(self.sysinfo.date_str.clone())
                     .into_any_element(),
             ),
+            IdleNotch::Info => {
+                let m = self.sysinfo.metrics;
+                let gpu_txt = m.gpu_pct.map(|v| format!("{v}%")).unwrap_or_else(|| "--".to_string());
+                let down_col = if self.dark { 0x4ade80 } else { 0x16a34a };
+                let up_col = if self.dark { 0x60a5fa } else { 0x2563eb };
+                let stat = |tag: &'static str, val: String, tag_col: u32, val_w: f32| {
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(2.5 * k))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(9.0 * k))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(tag_col))
+                                .child(tag),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(val_w * k))
+                                .font_family(self.mono_font.clone())
+                                .text_size(px(10.5 * k))
+                                .text_color(rgb(p.text))
+                                .whitespace_nowrap()
+                                .child(val),
+                        )
+                };
+                Some(
+                    div()
+                        .size_full()
+                        .pl(px(14.0 * k))
+                        .pr(px(6.0 * k))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(8.0 * k))
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0 * k))
+                                .child(stat("CPU", format!("{}%", m.cpu_pct), p.dim, 26.0))
+                                .child(stat("GPU", gpu_txt, p.dim, 26.0)),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(3.0 * k))
+                                .child(stat("↓", win::sysinfo::format_rate(m.net_down_bps), down_col, 27.0))
+                                .child(stat("↑", win::sysinfo::format_rate(m.net_up_bps), up_col, 27.0)),
+                        )
+                        .into_any_element(),
+                )
+            }
         }
     }
 

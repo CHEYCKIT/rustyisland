@@ -574,6 +574,16 @@ fn windows_dnd_active() -> bool {
     }
 }
 
+/// True when Windows reports an exclusive D3D fullscreen app (e.g. legacy DX9/DX11 games like DiRT 3)
+/// where waking a DWM topmost overlay forces a mode switch or drops the game to windowed mode.
+pub fn is_exclusive_d3d_fullscreen() -> bool {
+    use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
+    matches!(
+        unsafe { SHQueryUserNotificationState() },
+        Ok(QUNS_RUNNING_D3D_FULL_SCREEN)
+    )
+}
+
 /// True when Windows reports Do Not Disturb, presentation mode, or an exclusive D3D fullscreen app
 /// where showing a topmost toast overlay would interrupt gameplay or respect quiet hours (#63).
 pub fn suppress_notification_popup() -> bool {

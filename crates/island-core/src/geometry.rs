@@ -55,6 +55,8 @@ impl RectF {
 /// Design sizes at 100 % (matched to the reference NotchPixel proportions).
 pub const CLOSED_NOTCH: (f32, f32) = (190.0, 30.0);
 pub const CLOSED_PILL: (f32, f32) = (172.0, 30.0);
+/// The closed island when showing the standalone system Info idle widget (CPU, GPU, Net Up/Down).
+pub const INFO_IDLE_SIZE: (f32, f32) = (224.0, 30.0);
 pub const OPEN_SIZE: (f32, f32) = (390.0, 298.0);
 /// The closed island while a song plays: the cover, the title, and a menu.
 pub const MINI_SIZE: (f32, f32) = (248.0, 30.0);

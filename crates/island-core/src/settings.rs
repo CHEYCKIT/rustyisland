@@ -113,6 +113,8 @@ pub enum IdleNotch {
     Battery,
     Time,
     Date,
+    /// Standalone live system telemetry (CPU, GPU, Network Down/Up); cannot be combined with other idle widgets.
+    Info,
 }
 
 /// What the Timer tab shows.
@@ -256,6 +258,9 @@ pub struct Settings {
     pub always_show: bool,
     /// Keeps the closed island idle even while music (or timers/calendar) are active.
     pub idle_mode: IdleMode,
+    /// Show control OSD popups (volume, brightness, lock keys, mic) while hidden in fullscreen (settings.toml escape hatch).
+    #[serde(default = "default_true")]
+    pub fullscreen_osd: bool,
     /// Legacy setting retained for backward-compatible TOML deserialization (tabs are always shown).
     #[serde(default = "default_true", skip_serializing)]
     pub notifications: bool,
@@ -325,6 +330,7 @@ impl Default for Settings {
             always_hide: false,
             always_show: false,
             idle_mode: IdleMode::Off,
+            fullscreen_osd: true,
             notifications: true,
             notification_seconds: 5,
             music: true,
@@ -372,7 +378,11 @@ impl Settings {
             seen.push(*w);
             new
         });
-        self.idle_widgets.truncate(MAX_IDLE_WIDGETS);
+        if self.idle_widgets.contains(&IdleNotch::Info) {
+            self.idle_widgets = vec![IdleNotch::Info];
+        } else {
+            self.idle_widgets.truncate(MAX_IDLE_WIDGETS);
+        }
         if self.idle_widgets.is_empty() && self.idle_notch != IdleNotch::Empty {
             self.idle_widgets = vec![self.idle_notch];
         }
@@ -394,13 +404,27 @@ impl Settings {
 
     /// Turns an idle widget on or off (`Empty` clears them all). At most [`MAX_IDLE_WIDGETS`] may be active at once.
     /// The legacy single choice follows the first one.
+    pub fn idle_info_active(&self) -> bool {
+        self.idle_widgets.contains(&IdleNotch::Info)
+            || (self.idle_widgets.is_empty() && self.idle_notch == IdleNotch::Info)
+    }
+
     pub fn toggle_idle_widget(&mut self, w: IdleNotch) {
         if w == IdleNotch::Empty {
             self.idle_widgets.clear();
-        } else if let Some(i) = self.idle_widgets.iter().position(|x| *x == w) {
-            self.idle_widgets.remove(i);
-        } else if self.idle_widgets.len() < MAX_IDLE_WIDGETS {
-            self.idle_widgets.push(w);
+        } else if w == IdleNotch::Info {
+            if self.idle_widgets == [IdleNotch::Info] {
+                self.idle_widgets.clear();
+            } else {
+                self.idle_widgets = vec![IdleNotch::Info];
+            }
+        } else {
+            self.idle_widgets.retain(|x| *x != IdleNotch::Info);
+            if let Some(i) = self.idle_widgets.iter().position(|x| *x == w) {
+                self.idle_widgets.remove(i);
+            } else if self.idle_widgets.len() < MAX_IDLE_WIDGETS {
+                self.idle_widgets.push(w);
+            }
         }
         self.idle_notch = self.idle_widgets.first().copied().unwrap_or(IdleNotch::Empty);
     }
@@ -588,6 +612,30 @@ mod tests {
             let s = Settings { idle_mode: mode, ..Settings::default() };
             assert_eq!(Settings::parse(&s.to_toml()).unwrap().idle_mode, mode);
         }
+    }
+
+    #[test]
+    fn idle_info_is_exclusive_and_fullscreen_osd_round_trips() {
+        let mut s = Settings::default();
+        assert!(s.fullscreen_osd);
+        s.toggle_idle_widget(IdleNotch::Time);
+        s.toggle_idle_widget(IdleNotch::Date);
+        assert_eq!(s.idle_widgets, vec![IdleNotch::Time, IdleNotch::Date]);
+
+        s.toggle_idle_widget(IdleNotch::Info);
+        assert_eq!(s.idle_widgets, vec![IdleNotch::Info]);
+        assert!(s.idle_info_active());
+
+        s.toggle_idle_widget(IdleNotch::Battery);
+        assert_eq!(s.idle_widgets, vec![IdleNotch::Battery]);
+        assert!(!s.idle_info_active());
+
+        let parsed = Settings::parse(r#"idle_widgets = ["time", "date", "info"]
+fullscreen_osd = false
+"#).unwrap();
+        assert_eq!(parsed.idle_widgets, vec![IdleNotch::Info]);
+        assert!(parsed.idle_info_active());
+        assert!(!parsed.fullscreen_osd);
     }
 
     #[test]
