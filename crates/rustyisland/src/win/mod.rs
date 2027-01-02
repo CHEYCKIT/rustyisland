@@ -35,6 +35,7 @@ use island_core::settings::Settings;
 pub enum Event {
     Clip(String),
     ClipImage(clipboard::ClipImage),
+    ClipFiles(clipboard::ClipFiles),
     /// A toast, its app icon, and whether it should trigger a peek banner (false for startup seed).
     Toast {
         notif: Notif,
@@ -94,7 +95,7 @@ pub enum Event {
 
 use std::sync::atomic::AtomicBool;
 
-/// Kept always-on since tabs cannot be disabled; retained for background worker compatibility.
+/// Mirrors whether the Clipboard tab is enabled; disabling the tab stops clipboard capture completely.
 pub static CLIPBOARD_ON: AtomicBool = AtomicBool::new(true);
 pub static TOASTS_ON: AtomicBool = AtomicBool::new(true);
 pub static MUSIC_ON: AtomicBool = AtomicBool::new(true);

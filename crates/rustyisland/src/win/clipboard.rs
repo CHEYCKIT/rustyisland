@@ -5,14 +5,18 @@
 
 use std::io::Cursor;
 use std::os::windows::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use image::ImageFormat;
-use windows::Win32::Foundation::{HANDLE, HGLOBAL};
-use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_RGB};
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, SIZE};
+use windows::Win32::Graphics::Gdi::{
+    BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDIBits,
+    GetObjectW, HBITMAP, HGDIOBJ,
+};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
@@ -21,7 +25,11 @@ use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, Glo
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL,
 };
-use windows::core::w;
+use windows::Win32::UI::Shell::{
+    DragQueryFileW, HDROP, IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_INCACHEONLY,
+    SIIGBF_THUMBNAILONLY,
+};
+use windows::core::{HSTRING, w};
 
 use super::image::Raw;
 use super::{Event, Tx};
@@ -31,6 +39,8 @@ const CF_UNICODETEXT: u32 = 13;
 const CF_HDROP: u32 = 15;
 const CF_DIBV5: u32 = 17;
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_DIB_BYTES: usize = 64 * 1024 * 1024;
+const MAX_DROP_PATHS: usize = 500;
 const THUMB_MAX: u32 = 160;
 
 static OWN_WRITING: AtomicBool = AtomicBool::new(false);
@@ -88,10 +98,25 @@ pub struct ClipImage {
     pub is_gif: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct ClipFiles {
+    pub paths: Vec<PathBuf>,
+    /// Native thumbnail (image/GIF/video frame) or shell icon for the first path.
+    pub thumb: Option<Arc<Raw>>,
+    /// True when `thumb` is a visual content preview rather than a generic file/folder icon.
+    pub thumb_is_preview: bool,
+}
+
 enum ClipData {
     Text(String),
     Image(ClipImage),
-    GifFile(PathBuf),
+    Files(ClipFiles),
+}
+
+enum RawClip {
+    Text(String),
+    Image(ClipImage),
+    Files(Vec<PathBuf>),
 }
 
 pub fn is_gif_bytes(bytes: &[u8]) -> bool {
@@ -113,7 +138,11 @@ fn marked_sensitive() -> bool {
     unsafe {
         let exclude = RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
         let no_history = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
+        let viewer_ignore = RegisterClipboardFormatW(w!("Clipboard Viewer Ignore"));
         if exclude != 0 && IsClipboardFormatAvailable(exclude).is_ok() {
+            return true;
+        }
+        if viewer_ignore != 0 && IsClipboardFormatAvailable(viewer_ignore).is_ok() {
             return true;
         }
         if no_history != 0 && IsClipboardFormatAvailable(no_history).is_ok() {
@@ -129,12 +158,12 @@ fn marked_sensitive() -> bool {
     }
 }
 
-unsafe fn read_global_bytes(fmt: u32) -> Option<Vec<u8>> {
+unsafe fn read_global_bytes(fmt: u32, max_bytes: usize) -> Option<Vec<u8>> {
     unsafe {
         let h = GetClipboardData(fmt).ok()?;
         let g = HGLOBAL(h.0);
         let sz = GlobalSize(g);
-        if sz == 0 || sz > MAX_IMAGE_BYTES {
+        if sz == 0 || sz > max_bytes {
             return None;
         }
         let p = GlobalLock(g) as *const u8;
@@ -211,46 +240,14 @@ fn to_gif_clip_image(bytes: Vec<u8>) -> Option<ClipImage> {
     Some(ClipImage { png: bytes, thumb, width, height, hash, is_gif: true })
 }
 
-/// Parses a Win32 `DROPFILES` (`CF_HDROP`) buffer into file paths.
-fn parse_hdrop_paths(bytes: &[u8]) -> Vec<PathBuf> {
-    if bytes.len() < 20 {
-        return Vec::new();
+/// Builds a Win32 `DROPFILES` (`CF_HDROP`) buffer containing one or more file paths.
+fn build_hdrop_bytes(paths: &[PathBuf]) -> Vec<u8> {
+    let mut wide: Vec<u16> = Vec::new();
+    for path in paths {
+        wide.extend(path.as_os_str().encode_wide());
+        wide.push(0);
     }
-    let offset = u32::from_le_bytes(bytes[0..4].try_into().unwrap_or([0; 4])) as usize;
-    let wide = u32::from_le_bytes(bytes[16..20].try_into().unwrap_or([0; 4])) != 0;
-    if offset < 20 || offset >= bytes.len() {
-        return Vec::new();
-    }
-    let tail = &bytes[offset..];
-    let mut out = Vec::new();
-    if wide {
-        let mut units = Vec::new();
-        for chunk in tail.chunks_exact(2) {
-            let u = u16::from_le_bytes([chunk[0], chunk[1]]);
-            if u == 0 {
-                if units.is_empty() {
-                    break;
-                }
-                out.push(PathBuf::from(String::from_utf16_lossy(&units)));
-                units.clear();
-            } else {
-                units.push(u);
-            }
-        }
-    } else {
-        for part in tail.split(|&b| b == 0) {
-            if part.is_empty() {
-                break;
-            }
-            out.push(PathBuf::from(String::from_utf8_lossy(part).into_owned()));
-        }
-    }
-    out
-}
-
-/// Builds a Win32 `DROPFILES` (`CF_HDROP`) buffer containing a single file path.
-fn build_hdrop_bytes(path: &std::path::Path) -> Vec<u8> {
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0u16, 0u16]).collect();
+    wide.push(0);
     let mut buf = Vec::with_capacity(20 + wide.len() * 2);
     buf.extend_from_slice(&20u32.to_le_bytes()); // pFiles
     buf.extend_from_slice(&0i32.to_le_bytes());  // pt.x
@@ -261,6 +258,103 @@ fn build_hdrop_bytes(path: &std::path::Path) -> Vec<u8> {
         buf.extend_from_slice(&u.to_le_bytes());
     }
     buf
+}
+
+fn hbitmap_to_raw(hbmp: HBITMAP) -> Option<Arc<Raw>> {
+    unsafe {
+        let mut bm = BITMAP::default();
+        if GetObjectW(HGDIOBJ(hbmp.0), size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _)) == 0 {
+            return None;
+        }
+        let (w, h) = (bm.bmWidth, bm.bmHeight.abs());
+        if w <= 0 || h <= 0 || w > 2048 || h > 2048 {
+            return None;
+        }
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // top-down BGRA
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+        let hdc = CreateCompatibleDC(None);
+        if hdc.is_invalid() {
+            return None;
+        }
+        let rows = GetDIBits(hdc, hbmp, 0, h as u32, Some(bgra.as_mut_ptr() as *mut _), &mut bmi, DIB_RGB_COLORS);
+        let _ = DeleteDC(hdc);
+        if rows == 0 {
+            return None;
+        }
+        // Video/JPEG shell thumbnails often deliver 32-bit XRGB with alpha = 0; normalize to opaque.
+        if !bgra.chunks_exact(4).any(|px| px[3] != 0) {
+            for px in bgra.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+        } else {
+            // Un-premultiply partial-alpha shell bitmaps for straight BGRA GPUI rendering.
+            for px in bgra.chunks_exact_mut(4) {
+                let a = px[3] as u32;
+                if a > 0 && a < 255 {
+                    px[0] = ((px[0] as u32 * 255 + a / 2) / a).min(255) as u8;
+                    px[1] = ((px[1] as u32 * 255 + a / 2) / a).min(255) as u8;
+                    px[2] = ((px[2] as u32 * 255 + a / 2) / a).min(255) as u8;
+                }
+            }
+        }
+        let raw = Raw { w: w as u32, h: h as u32, bgra };
+        super::image::has_visible_pixels(&raw).then(|| Arc::new(raw))
+    }
+}
+
+fn shell_thumbnail(path: &Path, cache_only: bool) -> Option<Arc<Raw>> {
+    if !path.is_file() {
+        return None;
+    }
+    let wide = HSTRING::from(path.as_os_str());
+    unsafe {
+        let factory: IShellItemImageFactory = SHCreateItemFromParsingName(&wide, None).ok()?;
+        let mut flags = SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK;
+        if cache_only {
+            flags |= SIIGBF_INCACHEONLY;
+        }
+        let hbmp = factory.GetImage(SIZE { cx: THUMB_MAX as i32, cy: THUMB_MAX as i32 }, flags).ok()?;
+        let raw = hbitmap_to_raw(hbmp);
+        let _ = DeleteObject(HGDIOBJ(hbmp.0));
+        raw
+    }
+}
+
+/// Loads the best preview for a copied file/folder: decoded image/GIF thumbnail, native Windows video/doc thumbnail, or shell icon.
+/// Returns `(raw, is_visual_preview)`.
+pub fn file_preview(path: &Path, cache_only: bool) -> (Option<Arc<Raw>>, bool) {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    // Fast direct decode for standard image/GIF files (works even before Windows thumbnail cache warms up).
+    if matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico")) {
+        if let Ok(meta) = std::fs::metadata(path) {
+            if meta.is_file() && meta.len() > 0 && meta.len() as usize <= MAX_IMAGE_BYTES {
+                if let Ok(bytes) = std::fs::read(path) {
+                    if let Some(raw) = super::image::decode(&bytes, THUMB_MAX) {
+                        return (Some(raw), true);
+                    }
+                }
+            }
+        }
+    }
+    // Native Windows shell thumbnail (gives real video frames for .mp4/.mkv/.webm/.mov, PDFs, Office docs, etc.).
+    if let Some(raw) = shell_thumbnail(path, cache_only) {
+        return (Some(raw), true);
+    }
+    (super::shelf::file_icon(path), false)
 }
 
 /// Decodes a thumbnail `Raw` from persisted PNG bytes.
@@ -286,7 +380,28 @@ fn read_clipboard() -> Option<ClipData> {
             if marked_sensitive() {
                 return None;
             }
-            // Prefer non-empty text first.
+            // 1. Files & folders first (CF_HDROP): videos (.mp4), GIFs, images, docs, archives, folders, multi-file copies.
+            if IsClipboardFormatAvailable(CF_HDROP).is_ok() {
+                if let Ok(h) = GetClipboardData(CF_HDROP) {
+                    let hdrop = HDROP(h.0);
+                    let count = DragQueryFileW(hdrop, u32::MAX, None) as usize;
+                    let take = count.min(MAX_DROP_PATHS);
+                    let mut paths = Vec::with_capacity(take);
+                    for i in 0..take {
+                        let len = DragQueryFileW(hdrop, i as u32, None) as usize;
+                        if len == 0 {
+                            continue;
+                        }
+                        let mut buf = vec![0u16; len + 1];
+                        DragQueryFileW(hdrop, i as u32, Some(&mut buf));
+                        paths.push(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
+                    }
+                    if !paths.is_empty() {
+                        return Some(RawClip::Files(paths));
+                    }
+                }
+            }
+            // 2. Non-empty text (wins over bitmap because Word/Excel/browsers attach a bitmap alongside copied text).
             if IsClipboardFormatAvailable(CF_UNICODETEXT).is_ok() {
                 if let Ok(h) = GetClipboardData(CF_UNICODETEXT) {
                     let g = HGLOBAL(h.0);
@@ -299,54 +414,49 @@ fn read_clipboard() -> Option<ClipData> {
                         let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));
                         let _ = GlobalUnlock(g);
                         if !s.trim().is_empty() {
-                            return Some(ClipData::Text(s));
+                            return Some(RawClip::Text(s));
                         }
                     }
                 }
             }
-            // Animated GIFs placed directly on the clipboard as raw GIF bytes.
+            // 3. Raw animated GIF bytes on the clipboard.
             for gif_name in [w!("GIF"), w!("image/gif")] {
                 let gif_fmt = RegisterClipboardFormatW(gif_name);
                 if gif_fmt != 0 && IsClipboardFormatAvailable(gif_fmt).is_ok() {
-                    if let Some(bytes) = read_global_bytes(gif_fmt) {
+                    if let Some(bytes) = read_global_bytes(gif_fmt, MAX_IMAGE_BYTES) {
                         if let Some(ci) = to_gif_clip_image(bytes) {
-                            return Some(ClipData::Image(ci));
+                            return Some(RawClip::Image(ci));
                         }
                     }
                 }
             }
-            // Single GIF file drops (e.g. HyperSnip recordings put CF_HDROP pointing to a .gif file).
-            if IsClipboardFormatAvailable(CF_HDROP).is_ok() {
-                if let Some(bytes) = read_global_bytes(CF_HDROP) {
-                    let paths = parse_hdrop_paths(&bytes);
-                    if paths.len() == 1
-                        && paths[0]
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(|e| e.eq_ignore_ascii_case("gif"))
-                    {
-                        return Some(ClipData::GifFile(paths.into_iter().next().unwrap()));
-                    }
-                }
-            }
-            // Images: try PNG first (preserves transparency), then CF_DIBV5, then CF_DIB.
-            let png_fmt = RegisterClipboardFormatW(w!("PNG"));
-            if png_fmt != 0 && IsClipboardFormatAvailable(png_fmt).is_ok() {
-                if let Some(bytes) = read_global_bytes(png_fmt) {
-                    if let Ok(img) = image::load_from_memory_with_format(&bytes, ImageFormat::Png) {
-                        if let Some(ci) = to_clip_image(img) {
-                            return Some(ClipData::Image(ci));
+            // 4. Raw encoded images (PNG, JPEG, WebP) preserving transparency when present.
+            for (fmt_name, fmt) in [
+                (w!("PNG"), ImageFormat::Png),
+                (w!("image/png"), ImageFormat::Png),
+                (w!("JFIF"), ImageFormat::Jpeg),
+                (w!("image/jpeg"), ImageFormat::Jpeg),
+                (w!("image/webp"), ImageFormat::WebP),
+            ] {
+                let reg = RegisterClipboardFormatW(fmt_name);
+                if reg != 0 && IsClipboardFormatAvailable(reg).is_ok() {
+                    if let Some(bytes) = read_global_bytes(reg, MAX_IMAGE_BYTES) {
+                        if let Ok(img) = image::load_from_memory_with_format(&bytes, fmt) {
+                            if let Some(ci) = to_clip_image(img) {
+                                return Some(RawClip::Image(ci));
+                            }
                         }
                     }
                 }
             }
+            // 5. Device-independent bitmaps (CF_DIBV5 / CF_DIB, up to 64 MB for 4K/5K screenshots).
             for fmt in [CF_DIBV5, CF_DIB] {
                 if IsClipboardFormatAvailable(fmt).is_ok() {
-                    if let Some(dib) = read_global_bytes(fmt) {
+                    if let Some(dib) = read_global_bytes(fmt, MAX_DIB_BYTES) {
                         if let Some(bmp) = dib_to_bmp(&dib) {
                             if let Ok(img) = image::load_from_memory_with_format(&bmp, ImageFormat::Bmp) {
                                 if let Some(ci) = to_clip_image(img) {
-                                    return Some(ClipData::Image(ci));
+                                    return Some(RawClip::Image(ci));
                                 }
                             }
                         }
@@ -356,23 +466,25 @@ fn read_clipboard() -> Option<ClipData> {
             None
         })();
         let _ = CloseClipboard();
-        // Read & decode dropped GIF files outside OpenClipboard so we never block other apps during file I/O.
+        // Extract file thumbnails/icons outside OpenClipboard so we never block other apps during shell/disk I/O.
         match data {
-            Some(ClipData::GifFile(path)) => {
-                let meta = std::fs::metadata(&path).ok()?;
-                if !meta.is_file() || meta.len() == 0 || meta.len() as usize > MAX_IMAGE_BYTES {
-                    return None;
-                }
-                let bytes = std::fs::read(&path).ok()?;
-                to_gif_clip_image(bytes).map(ClipData::Image)
+            Some(RawClip::Text(s)) => Some(ClipData::Text(s)),
+            Some(RawClip::Image(ci)) => Some(ClipData::Image(ci)),
+            Some(RawClip::Files(paths)) => {
+                let (thumb, thumb_is_preview) = file_preview(&paths[0], false);
+                Some(ClipData::Files(ClipFiles { paths, thumb, thumb_is_preview }))
             }
-            other => other,
+            None => None,
         }
     }
 }
 
 pub fn spawn(tx: Tx) {
     std::thread::spawn(move || {
+        // STA COM enables Windows shell thumbnail providers (video frames, PDFs, Office docs) on this thread.
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
         let mut last = unsafe { GetClipboardSequenceNumber() };
         loop {
             std::thread::sleep(Duration::from_millis(350));
@@ -401,7 +513,12 @@ pub fn spawn(tx: Tx) {
                         return;
                     }
                 }
-                Some(ClipData::GifFile(_)) | None => {}
+                Some(ClipData::Files(files)) => {
+                    if !tx.send(Event::ClipFiles(files)) {
+                        return;
+                    }
+                }
+                None => {}
             }
         }
     });
@@ -437,7 +554,46 @@ pub fn set_text(text: &str) -> bool {
     ok
 }
 
-/// Puts an animated GIF on the clipboard as a `CF_HDROP` file drop (matching HyperSnip so Discord, browsers, and Explorer preserve animation).
+/// Puts one or more existing files/folders on the clipboard as `CF_HDROP` with `Preferred DropEffect = DROPEFFECT_COPY`.
+pub fn set_files(paths: &[PathBuf]) -> bool {
+    let existing: Vec<PathBuf> = paths.iter().filter(|p| p.exists()).cloned().collect();
+    if existing.is_empty() {
+        return false;
+    }
+    let hdrop = build_hdrop_bytes(&existing);
+    let drop_effect = 1u32.to_le_bytes(); // DROPEFFECT_COPY
+    begin_own_write();
+    let ok = unsafe {
+        if OpenClipboard(None).is_err() {
+            end_own_write();
+            return false;
+        }
+        let put = |fmt: u32, bytes: &[u8]| -> bool {
+            let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) else { return false };
+            let p = GlobalLock(g) as *mut u8;
+            if p.is_null() {
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+            let _ = GlobalUnlock(g);
+            SetClipboardData(fmt, Some(HANDLE(g.0))).is_ok()
+        };
+        let ok = EmptyClipboard().is_ok() && {
+            let hdrop_ok = put(CF_HDROP, &hdrop);
+            let eff_fmt = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+            if hdrop_ok && eff_fmt != 0 {
+                let _ = put(eff_fmt, &drop_effect);
+            }
+            hdrop_ok
+        };
+        let _ = CloseClipboard();
+        ok
+    };
+    end_own_write();
+    ok
+}
+
+/// Puts raw animated GIF bytes on the clipboard as a `CF_HDROP` file drop so Discord, browsers, and Explorer preserve animation.
 fn set_gif(gif: &[u8]) -> bool {
     if gif.is_empty() || gif.len() > MAX_IMAGE_BYTES {
         return false;
@@ -453,33 +609,7 @@ fn set_gif(gif: &[u8]) -> bool {
     if need_write && std::fs::write(&path, gif).is_err() {
         return false;
     }
-    let hdrop = build_hdrop_bytes(&path);
-    begin_own_write();
-    let ok = unsafe {
-        if OpenClipboard(None).is_err() {
-            end_own_write();
-            return false;
-        }
-        let ok = EmptyClipboard().is_ok() && {
-            let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, hdrop.len()) else {
-                let _ = CloseClipboard();
-                end_own_write();
-                return false;
-            };
-            let p = GlobalLock(g) as *mut u8;
-            if p.is_null() {
-                false
-            } else {
-                std::ptr::copy_nonoverlapping(hdrop.as_ptr(), p, hdrop.len());
-                let _ = GlobalUnlock(g);
-                SetClipboardData(CF_HDROP, Some(HANDLE(g.0))).is_ok()
-            }
-        };
-        let _ = CloseClipboard();
-        ok
-    };
-    end_own_write();
-    ok
+    set_files(&[path])
 }
 
 /// Puts image bytes on the clipboard: animated GIFs as `CF_HDROP`, static PNGs as both `"PNG"` and 32-bit bottom-up `CF_DIB`.

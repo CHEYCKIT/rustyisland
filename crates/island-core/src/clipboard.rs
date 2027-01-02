@@ -7,7 +7,9 @@
 use serde::{Deserialize, Serialize};
 
 /// Anything longer is not "a clip" (a whole file pasted into an editor) and is not kept.
-pub const MAX_BYTES: usize = 64 * 1024;
+pub const MAX_BYTES: usize = 256 * 1024;
+/// Maximum number of paths kept in a single file-drop clipboard entry.
+pub const MAX_FILES: usize = 500;
 
 fn is_false(v: &bool) -> bool {
     !*v
@@ -32,6 +34,9 @@ pub struct Entry {
     pub pinned: bool,
     #[serde(default)]
     pub image: Option<ImageMeta>,
+    /// Copied file/folder paths (`CF_HDROP`); empty for plain text and raw image entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -63,7 +68,7 @@ impl History {
         if text.trim().is_empty() || text.len() > MAX_BYTES {
             return false;
         }
-        if let Some(i) = self.entries.iter().position(|e| e.image.is_none() && e.text == text) {
+        if let Some(i) = self.entries.iter().position(|e| e.image.is_none() && e.files.is_empty() && e.text == text) {
             let mut e = self.entries.remove(i);
             e.at = at;
             let unchanged = i == 0;
@@ -72,7 +77,7 @@ impl History {
         }
         let id = self.next_id;
         self.next_id += 1;
-        self.entries.insert(0, Entry { id, text: text.to_string(), at, pinned: false, image: None });
+        self.entries.insert(0, Entry { id, text: text.to_string(), at, pinned: false, image: None, files: Vec::new() });
         self.trim(max);
         true
     }
@@ -109,7 +114,38 @@ impl History {
         } else {
             format!("Image {width}×{height}")
         };
-        self.entries.insert(0, Entry { id, text: label, at, pinned: false, image: Some(meta) });
+        self.entries.insert(0, Entry { id, text: label, at, pinned: false, image: Some(meta), files: Vec::new() });
+        self.trim(max);
+        Some(id)
+    }
+
+    /// Adds a file/folder drop (`CF_HDROP`, single or multiple paths of any type). Returns `Some(id)` when the history changed.
+    pub fn push_files(&mut self, paths: &[String], at: u64, max: usize) -> Option<u64> {
+        let cleaned: Vec<String> = paths
+            .iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .take(MAX_FILES)
+            .collect();
+        if cleaned.is_empty() {
+            return None;
+        }
+        if let Some(i) = self.entries.iter().position(|e| e.files == cleaned) {
+            let mut e = self.entries.remove(i);
+            e.at = at;
+            let id = e.id;
+            self.entries.insert(0, e);
+            return (i != 0).then_some(id);
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let first = file_display_name(&cleaned[0]);
+        let label = if cleaned.len() == 1 {
+            first
+        } else {
+            format!("{first} (+{})", cleaned.len() - 1)
+        };
+        self.entries.insert(0, Entry { id, text: label, at, pinned: false, image: None, files: cleaned });
         self.trim(max);
         Some(id)
     }
@@ -158,6 +194,11 @@ impl History {
         self.entries.retain(|e| e.pinned);
     }
 
+    /// Drops every entry including pinned ones (used when the Clipboard tab is disabled).
+    pub fn clear_all(&mut self) {
+        self.entries.clear();
+    }
+
     pub fn get(&self, id: u64) -> Option<&Entry> {
         self.entries.iter().find(|e| e.id == id)
     }
@@ -171,7 +212,9 @@ impl History {
                 return true;
             }
             let t = e.text.to_lowercase();
-            words.iter().all(|w| t.contains(w))
+            words
+                .iter()
+                .all(|w| t.contains(w) || e.files.iter().any(|f| f.to_lowercase().contains(w)))
         };
         let mut out: Vec<&Entry> = self.entries.iter().filter(|e| e.pinned).filter(hit).collect();
         out.extend(self.entries.iter().filter(|e| !e.pinned).filter(hit));
@@ -186,10 +229,20 @@ impl History {
     pub fn from_json(text: &str, max: usize) -> History {
         let mut h: History = serde_json::from_str(text).unwrap_or_default();
         h.next_id = h.entries.iter().map(|e| e.id + 1).max().unwrap_or(0).max(h.next_id);
-        h.entries.retain(|e| e.image.is_some() || (!e.text.trim().is_empty() && e.text.len() <= MAX_BYTES));
+        h.entries.retain(|e| {
+            e.image.is_some()
+                || !e.files.is_empty()
+                || (!e.text.trim().is_empty() && e.text.len() <= MAX_BYTES)
+        });
         h.trim(max);
         h
     }
+}
+
+fn file_display_name(path: &str) -> String {
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    let name = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+    if name.is_empty() { path.to_string() } else { name.to_string() }
 }
 
 /// One line for a list row: whitespace folded, cut at `max_chars` characters with an ellipsis.
@@ -352,5 +405,27 @@ mod tests {
         let reloaded = History::from_json(&h.to_json(), 10);
         assert_eq!(reloaded.entries(), h.entries());
         assert!(reloaded.get(id).unwrap().image.unwrap().gif);
+    }
+
+    #[test]
+    fn files_entries_dedup_search_clear_all_and_round_trip() {
+        let mut h = History::new();
+        let mp4 = vec![r"C:\Temp\HyperSnip\clip.mp4".to_string()];
+        let id = h.push_files(&mp4, 1, 5).expect("new file");
+        assert_eq!(h.entries()[0].text, "clip.mp4");
+        assert_eq!(h.entries()[0].files, mp4);
+        assert_eq!(h.push_files(&mp4, 2, 5), None, "same file at front is a no-op");
+        let multi = vec![r"C:\dir\one.mp4".to_string(), r"C:	wo.pdf".to_string()];
+        h.push_files(&multi, 3, 5).expect("multi files");
+        assert_eq!(h.entries()[0].text, "one.mp4 (+1)");
+        assert_eq!(h.view("pdf").len(), 1);
+        assert_eq!(h.view("mp4").len(), 2);
+        let reloaded = History::from_json(&h.to_json(), 10);
+        assert_eq!(reloaded.entries(), h.entries());
+        assert_eq!(reloaded.get(id).unwrap().files, mp4);
+
+        h.toggle_pin(id);
+        h.clear_all();
+        assert!(h.is_empty());
     }
 }

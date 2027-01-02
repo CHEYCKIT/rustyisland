@@ -813,6 +813,8 @@ struct IslandView {
     clip_view: ClipView,
     filter_page: bool,
     clip_images: HashMap<u64, (Vec<u8>, Arc<win::image::Raw>)>,
+    /// Thumbnail or shell icon per clipboard file-drop entry id: `(raw, is_visual_preview)`.
+    clip_file_thumbs: HashMap<u64, (Arc<win::image::Raw>, bool)>,
     search: String,
     searching: bool,
     focus: FocusHandle,
@@ -1073,13 +1075,16 @@ impl IslandView {
         }
         let rusty_font: SharedString = "Bricolage Grotesque".into();
         win::sysinfo::set_metrics_enabled(settings.idle_info_active());
+        let clipboard_enabled = settings.tab_shown(Tab::Clipboard);
+        win::CLIPBOARD_ON.store(clipboard_enabled, std::sync::atomic::Ordering::Relaxed);
         let sysinfo = win::sysinfo::read_now();
         let lock_keys = win::lockkeys::read_now();
         let catalog = load_catalog();
 
         let mut clip_images: HashMap<u64, (Vec<u8>, Arc<win::image::Raw>)> = HashMap::new();
+        let mut clip_file_thumbs: HashMap<u64, (Arc<win::image::Raw>, bool)> = HashMap::new();
         let mut imgs: HashMap<usize, (Arc<win::image::Raw>, Arc<RenderImage>)> = HashMap::new();
-        let history = if settings.clipboard_persist {
+        let history = if settings.clipboard_persist && clipboard_enabled {
             let h = history_path()
                 .and_then(|p| std::fs::read_to_string(p).ok())
                 .map(|t| History::from_json(&t, settings.clipboard_max as usize))
@@ -1110,6 +1115,18 @@ impl IslandView {
                                 clip_images.insert(meta.hash, (png, thumb));
                             }
                         }
+                    }
+                } else if let Some(first) = e.files.first() {
+                    let (thumb, is_preview) = win::clipboard::file_preview(std::path::Path::new(first), true);
+                    if let Some(thumb) = thumb {
+                        let key = Arc::as_ptr(&thumb) as usize;
+                        if let Some(buf) = image::RgbaImage::from_raw(thumb.w, thumb.h, thumb.bgra.clone()) {
+                            imgs.insert(
+                                key,
+                                (thumb.clone(), Arc::new(RenderImage::new(vec![image::Frame::new(buf)]))),
+                            );
+                        }
+                        clip_file_thumbs.insert(e.id, (thumb, is_preview));
                     }
                 }
             }
@@ -1182,6 +1199,7 @@ impl IslandView {
             clip_view: ClipView::All,
             filter_page: false,
             clip_images,
+            clip_file_thumbs,
             search: String::new(),
             searching: false,
             focus: cx.focus_handle(),
@@ -1730,6 +1748,9 @@ impl IslandView {
             changed = true;
             match ev {
                 Event::Clip(text) => {
+                    if !self.settings.tab_shown(Tab::Clipboard) {
+                        continue;
+                    }
                     if self
                         .history
                         .push(&text, unix_now(), self.settings.clipboard_max as usize)
@@ -1741,6 +1762,9 @@ impl IslandView {
                     }
                 }
                 Event::ClipImage(ci) => {
+                    if !self.settings.tab_shown(Tab::Clipboard) {
+                        continue;
+                    }
                     self.keep_img(&ci.thumb);
                     let res = if ci.is_gif {
                         self.history.push_gif(
@@ -1771,6 +1795,39 @@ impl IslandView {
                                 let _ = std::fs::write(p, &ci.png);
                             }
                         }
+                        self.prune_clip_images();
+                        if self.is_primary {
+                            self.save_history();
+                        }
+                    }
+                    self.prune_imgs();
+                }
+                Event::ClipFiles(cf) => {
+                    if !self.settings.tab_shown(Tab::Clipboard) {
+                        continue;
+                    }
+                    let path_strs: Vec<String> = cf
+                        .paths
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect();
+                    let res = self.history.push_files(
+                        &path_strs,
+                        unix_now(),
+                        self.settings.clipboard_max as usize,
+                    );
+                    let entry_id = res.or_else(|| {
+                        self.history
+                            .entries()
+                            .first()
+                            .filter(|e| e.files == path_strs)
+                            .map(|e| e.id)
+                    });
+                    if let (Some(id), Some(raw)) = (entry_id, cf.thumb) {
+                        self.keep_img(&raw);
+                        self.clip_file_thumbs.insert(id, (raw, cf.thumb_is_preview));
+                    }
+                    if res.is_some() {
                         self.prune_clip_images();
                         if self.is_primary {
                             self.save_history();
@@ -2307,11 +2364,18 @@ impl IslandView {
                     .values()
                     .map(|(_, a)| Arc::as_ptr(a) as usize),
             )
+            .chain(
+                self.clip_file_thumbs
+                    .values()
+                    .map(|(a, _)| Arc::as_ptr(a) as usize),
+            )
             .collect();
         self.imgs.retain(|k, _| live.contains(k));
     }
 
     fn prune_clip_images(&mut self) {
+        let live_ids: HashSet<u64> = self.history.entries().iter().map(|e| e.id).collect();
+        self.clip_file_thumbs.retain(|id, _| live_ids.contains(id));
         let live_hashes: HashSet<u64> = self
             .history
             .entries()
@@ -2633,9 +2697,27 @@ impl IslandView {
     }
 
     fn save_history(&self) {
-        if self.settings.clipboard_persist {
+        if self.settings.clipboard_persist && self.settings.tab_shown(Tab::Clipboard) {
             if let Some(p) = history_path() {
                 let _ = std::fs::write(p, self.history.to_json());
+            }
+        }
+    }
+
+    fn clear_all_clipboard(&mut self) {
+        self.history.clear_all();
+        self.clip_images.clear();
+        self.clip_file_thumbs.clear();
+        self.prune_imgs();
+        if self.searching {
+            self.end_search();
+        }
+        if self.is_primary {
+            if let Some(p) = history_path() {
+                let _ = std::fs::remove_file(p);
+            }
+            if let Some(dir) = clips_dir() {
+                let _ = std::fs::remove_dir_all(dir);
             }
         }
     }
@@ -2961,6 +3043,13 @@ impl IslandView {
         if self.settings.idle_info_active() != before.idle_info_active() {
             win::sysinfo::set_metrics_enabled(self.settings.idle_info_active());
         }
+        let clip_on = self.settings.tab_shown(Tab::Clipboard);
+        if clip_on != before.tab_shown(Tab::Clipboard) {
+            win::CLIPBOARD_ON.store(clip_on, std::sync::atomic::Ordering::Relaxed);
+            if !clip_on {
+                self.clear_all_clipboard();
+            }
+        }
         if (self.settings.style, self.settings.size_percent, self.settings.pill_gap)
             != (before.style, before.size_percent, before.pill_gap)
         {
@@ -2998,7 +3087,7 @@ impl IslandView {
         if self.settings.start_with_windows != before.start_with_windows {
             win::startup::set(self.settings.start_with_windows);
         }
-        if self.settings.clipboard_persist && !before.clipboard_persist {
+        if self.settings.clipboard_persist && !before.clipboard_persist && self.settings.tab_shown(Tab::Clipboard) {
             self.save_history();
             if let Some(dir) = clips_dir() {
                 let _ = std::fs::create_dir_all(dir);
@@ -5465,22 +5554,66 @@ impl IslandView {
         let text = e.text.clone();
         let pinned = e.pinned;
         let img_meta = e.image;
+        let files = e.files.clone();
+        let is_files = !files.is_empty();
         let thumb = img_meta
             .and_then(|m| self.clip_images.get(&m.hash))
             .and_then(|(_, raw)| self.pic(&Some(raw.clone())));
         let copy_png = img_meta
             .and_then(|m| self.clip_images.get(&m.hash))
             .map(|(png, _)| png.clone());
+        let file_thumb = if is_files {
+            self.clip_file_thumbs
+                .get(&id)
+                .and_then(|(raw, prev)| self.pic(&Some(raw.clone())).map(|img| (img, *prev)))
+        } else {
+            None
+        };
+        let file_badge = if is_files {
+            if files.len() > 1 {
+                Some(format!("{} FILES", files.len()))
+            } else {
+                let path = std::path::Path::new(&files[0]);
+                if path.is_dir() {
+                    Some("DIR".to_string())
+                } else {
+                    path.extension()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.to_ascii_uppercase())
+                        .filter(|s| !s.is_empty() && s.len() <= 6)
+                }
+            }
+        } else {
+            None
+        };
         let is_gif = img_meta.is_some_and(|m| m.gif);
-        let dims = img_meta.map(|m| {
-            if m.gif {
+        let dims = if let Some(m) = img_meta {
+            Some(if m.gif {
                 format!("GIF {}×{}", m.width, m.height)
             } else {
                 self.trf("Image {}×{}", &[Arg::Pos(&m.width.to_string()), Arg::Pos(&m.height.to_string())])
-            }
-        });
+            })
+        } else if is_files && file_thumb.as_ref().is_some_and(|(_, prev)| *prev) {
+            Some(text.clone())
+        } else {
+            None
+        };
         let footer_h = 14.0 * k;
         let body_h = (h - 10.0 * k - 3.0 * k - footer_h).max(24.0 * k);
+        let badge_el = |label: String| {
+            div()
+                .absolute()
+                .top(px(3.0 * k))
+                .left(px(3.0 * k))
+                .px(px(4.0 * k))
+                .py(px(1.0 * k))
+                .rounded(px(3.0 * k))
+                .bg(rgba(0x0000_00b8))
+                .text_size(px(8.0 * k))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(0xffff_ff))
+                .child(label)
+        };
         let body_el = if img_meta.is_some() {
             div()
                 .relative()
@@ -5506,23 +5639,61 @@ impl IslandView {
                         .child(Self::icon("icons/image.svg", 14.0 * k, p.dim))
                         .into_any_element(),
                 })
-                .when(is_gif, |d| {
-                    d.child(
-                        div()
-                            .absolute()
-                            .top(px(3.0 * k))
-                            .left(px(3.0 * k))
-                            .px(px(4.0 * k))
-                            .py(px(1.0 * k))
-                            .rounded(px(3.0 * k))
-                            .bg(rgba(0x0000_00b8))
-                            .text_size(px(8.0 * k))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0xffff_ff))
-                            .child("GIF"),
-                    )
-                })
+                .when(is_gif, |d| d.child(badge_el("GIF".to_string())))
                 .into_any_element()
+        } else if is_files {
+            match file_thumb {
+                Some((t, true)) => div()
+                    .relative()
+                    .flex_none()
+                    .w_full()
+                    .h(px(body_h))
+                    .overflow_hidden()
+                    .rounded(px(5.0 * k))
+                    .child(
+                        img(t)
+                            .w_full()
+                            .h(px(body_h))
+                            .rounded(px(5.0 * k))
+                            .object_fit(ObjectFit::Cover),
+                    )
+                    .when_some(file_badge.clone(), |d, b| d.child(badge_el(b)))
+                    .into_any_element(),
+                other_icon => div()
+                    .relative()
+                    .flex_none()
+                    .w_full()
+                    .h(px(body_h))
+                    .overflow_hidden()
+                    .rounded(px(5.0 * k))
+                    .bg(rgba(p.search))
+                    .px(px(5.0 * k))
+                    .py(px(4.0 * k))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(3.0 * k))
+                    .child(match other_icon {
+                        Some((ic, false)) => img(ic)
+                            .size(px(24.0 * k))
+                            .object_fit(ObjectFit::Contain)
+                            .into_any_element(),
+                        _ => Self::icon("icons/inbox.svg", 18.0 * k, p.dim).into_any_element(),
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .line_clamp(2)
+                            .text_center()
+                            .text_size(px(9.5 * k))
+                            .line_height(px(12.0 * k))
+                            .text_color(rgb(p.text))
+                            .child(text.clone()),
+                    )
+                    .when_some(file_badge.clone(), |d, b| d.child(badge_el(b)))
+                    .into_any_element(),
+            }
         } else {
             div()
                 .flex_none()
@@ -5612,7 +5783,10 @@ impl IslandView {
                 if this.searching {
                     this.end_search();
                 }
-                let ok = if let Some(png) = &copy_png {
+                let ok = if !files.is_empty() {
+                    let paths: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
+                    win::clipboard::set_files(&paths)
+                } else if let Some(png) = &copy_png {
                     win::clipboard::set_image(png)
                 } else if img_meta.is_none() {
                     win::clipboard::set_text(&text)
@@ -5760,19 +5934,22 @@ impl IslandView {
         }
         if !card {
             for e in entries.iter().take(200) {
-            let (id, text, pinned, img_meta) = (e.id, e.text.clone(), e.pinned, e.image);
-            let row_h = match (img_meta.is_some(), card) {
-                (true, true) => 62.0 * k,
-                (true, false) => 44.0 * k,
-                (false, true) => 56.0 * k,
-                (false, false) => 32.0 * k,
-            };
+            let (id, text, pinned, img_meta, files) = (e.id, e.text.clone(), e.pinned, e.image, e.files.clone());
+            let is_files = !files.is_empty();
+            let row_h = if img_meta.is_some() || is_files { 44.0 * k } else { 32.0 * k };
             let thumb = img_meta
                 .and_then(|m| self.clip_images.get(&m.hash))
                 .and_then(|(_, raw)| self.pic(&Some(raw.clone())));
             let copy_png = img_meta
                 .and_then(|m| self.clip_images.get(&m.hash))
                 .map(|(png, _)| png.clone());
+            let file_thumb = if is_files {
+                self.clip_file_thumbs
+                    .get(&id)
+                    .and_then(|(raw, prev)| self.pic(&Some(raw.clone())).map(|img| (img, *prev)))
+            } else {
+                None
+            };
             let body_el = if let Some(meta) = img_meta {
                 div()
                     .flex_1()
@@ -5852,15 +6029,106 @@ impl IslandView {
                             ),
                     )
                     .into_any_element()
+            } else if is_files {
+                let badge = if files.len() > 1 {
+                    Some(format!("×{}", files.len()))
+                } else {
+                    let path = std::path::Path::new(&files[0]);
+                    if path.is_dir() {
+                        Some("DIR".to_string())
+                    } else {
+                        path.extension()
+                            .and_then(|s| s.to_str())
+                            .map(|s| s.to_ascii_uppercase())
+                            .filter(|s| !s.is_empty() && s.len() <= 5)
+                    }
+                };
+                let subtitle = if files.len() > 1 {
+                    format!("{} files · {}", files.len(), self.ago_text(now, e.at))
+                } else if let Some(b) = &badge {
+                    format!("{b} · {}", self.ago_text(now, e.at))
+                } else {
+                    self.ago_text(now, e.at)
+                };
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0 * k))
+                    .child(match file_thumb {
+                        Some((t, true)) => div()
+                            .relative()
+                            .w(px(52.0 * k))
+                            .h(px(34.0 * k))
+                            .flex_none()
+                            .overflow_hidden()
+                            .rounded(px(6.0 * k))
+                            .child(img(t).size_full().rounded(px(6.0 * k)).object_fit(ObjectFit::Cover))
+                            .when_some(badge.clone(), |d, b| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(2.0 * k))
+                                        .left(px(2.0 * k))
+                                        .px(px(3.0 * k))
+                                        .rounded(px(2.5 * k))
+                                        .bg(rgba(0x0000_00b8))
+                                        .text_size(px(7.0 * k))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(0xffff_ff))
+                                        .child(b),
+                                )
+                            })
+                            .into_any_element(),
+                        other_icon => div()
+                            .w(px(34.0 * k))
+                            .h(px(34.0 * k))
+                            .flex_none()
+                            .rounded(px(6.0 * k))
+                            .bg(rgba(p.card))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(match other_icon {
+                                Some((ic, false)) => img(ic)
+                                    .size(px(22.0 * k))
+                                    .object_fit(ObjectFit::Contain)
+                                    .into_any_element(),
+                                _ => Self::icon("icons/inbox.svg", 14.0 * k, p.dim).into_any_element(),
+                            })
+                            .into_any_element(),
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.0 * k))
+                                    .text_color(rgb(p.text))
+                                    .child(text.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5 * k))
+                                    .text_color(rgb(p.dim))
+                                    .child(subtitle),
+                            ),
+                    )
+                    .into_any_element()
             } else {
                 div()
                     .flex_1()
                     .min_w(px(0.0))
-                    .when(!card, |d| d.truncate())
-                    .when(card, |d| d.line_clamp(3).text_size(px(11.5 * k)))
+                    .truncate()
                     .text_size(px(12.0 * k))
                     .text_color(rgb(p.text))
-                    .child(preview(&text, if card { 180 } else { 64 }))
+                    .child(preview(&text, 64))
                     .into_any_element()
             };
 
@@ -5917,7 +6185,10 @@ impl IslandView {
                         if this.searching {
                             this.end_search();
                         }
-                        let ok = if let Some(png) = &copy_png {
+                        let ok = if !files.is_empty() {
+                            let paths: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
+                            win::clipboard::set_files(&paths)
+                        } else if let Some(png) = &copy_png {
                             win::clipboard::set_image(png)
                         } else if img_meta.is_none() {
                             win::clipboard::set_text(&text)
