@@ -38,11 +38,16 @@ fn to_raw(img: image::DynamicImage) -> Raw {
     Raw { w, h, bgra }
 }
 
-/// A picture file (PNG, JPEG, ...) as pixels, no bigger than `max` px on a side.
+/// Scales an already-decoded image to at most `max` px on a side and converts it to straight BGRA.
+pub fn from_dynamic(img: image::DynamicImage, max: u32) -> Arc<Raw> {
+    let img = if img.width() > max || img.height() > max { img.thumbnail(max, max) } else { img };
+    Arc::new(to_raw(img))
+}
+
+/// A picture file (PNG, JPEG, GIF, ...) as pixels, no bigger than `max` px on a side.
 pub fn decode(bytes: &[u8], max: u32) -> Option<Arc<Raw>> {
     let img = image::load_from_memory(bytes).ok()?;
-    let img = if img.width() > max || img.height() > max { img.thumbnail(max, max) } else { img };
-    Some(Arc::new(to_raw(img)))
+    Some(from_dynamic(img, max))
 }
 
 /// Decodes album artwork once to produce the cover (<= 256 px), soft blur wash (64 px),

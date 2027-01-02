@@ -361,6 +361,11 @@ fn clip_png_path(hash: u64) -> Option<PathBuf> {
     Some(clips_dir()?.join(format!("{hash:016x}.png")))
 }
 
+fn clip_asset_path(hash: u64, gif: bool) -> Option<PathBuf> {
+    let ext = if gif { "gif" } else { "png" };
+    Some(clips_dir()?.join(format!("{hash:016x}.{ext}")))
+}
+
 /// The settings file as it is right now, without `load_settings`' first-start side effects (the log
 /// line and the Run-key rewrite). `reconcile` polls this every couple of seconds; `None` while the
 /// file is missing or mid-write, so callers keep the windows they already have.
@@ -1081,8 +1086,12 @@ impl IslandView {
                 .unwrap_or_default();
             for e in h.entries() {
                 if let Some(meta) = e.image {
-                    if let Some(path) = clip_png_path(meta.hash) {
-                        if let Ok(png) = std::fs::read(path) {
+                    if let Some(path) = clip_asset_path(meta.hash, meta.gif) {
+                        if let Ok(png) = std::fs::read(&path).or_else(|_| {
+                            clip_png_path(meta.hash)
+                                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+                                .and_then(std::fs::read)
+                        }) {
                             if let Some(thumb) = win::clipboard::decode_thumb(&png) {
                                 let key = Arc::as_ptr(&thumb) as usize;
                                 if let Some(buf) =
@@ -1408,7 +1417,7 @@ impl IslandView {
         if self.island.visible()
             && !win::window::is_concealed()
             && !self.menu_open
-            && !self.island.tucked()
+            && (!self.island.tucked() || self.osd_active(now))
             && now - self.last_topmost > 2.0
         {
             self.last_topmost = now;
@@ -1639,7 +1648,7 @@ impl IslandView {
         let osd_to = if self.osd_active(now) { 1.0 } else { 0.0 };
         if self.osd_anim.target() != osd_to {
             self.osd_anim.retarget(now, osd_to, Spring::SNAP);
-            if osd_to > 0.5 && self.island.hidden_by_fullscreen() {
+            if osd_to > 0.5 && (self.island.hidden_by_fullscreen() || self.island.tucked()) {
                 if let Some(h) = self.hwnd {
                     win::window::force_topmost(h);
                 }
@@ -1733,13 +1742,23 @@ impl IslandView {
                 }
                 Event::ClipImage(ci) => {
                     self.keep_img(&ci.thumb);
-                    let res = self.history.push_image(
-                        ci.width,
-                        ci.height,
-                        ci.hash,
-                        unix_now(),
-                        self.settings.clipboard_max as usize,
-                    );
+                    let res = if ci.is_gif {
+                        self.history.push_gif(
+                            ci.width,
+                            ci.height,
+                            ci.hash,
+                            unix_now(),
+                            self.settings.clipboard_max as usize,
+                        )
+                    } else {
+                        self.history.push_image(
+                            ci.width,
+                            ci.height,
+                            ci.hash,
+                            unix_now(),
+                            self.settings.clipboard_max as usize,
+                        )
+                    };
                     self.clip_images
                         .entry(ci.hash)
                         .or_insert((ci.png.clone(), ci.thumb));
@@ -1748,7 +1767,7 @@ impl IslandView {
                             if let Some(dir) = clips_dir() {
                                 let _ = std::fs::create_dir_all(dir);
                             }
-                            if let Some(p) = clip_png_path(ci.hash) {
+                            if let Some(p) = clip_asset_path(ci.hash, ci.is_gif) {
                                 let _ = std::fs::write(p, &ci.png);
                             }
                         }
@@ -2308,8 +2327,10 @@ impl IslandView {
         for h in removed {
             self.clip_images.remove(&h);
             if self.settings.clipboard_persist {
-                if let Some(p) = clip_png_path(h) {
-                    let _ = std::fs::remove_file(p);
+                for gif in [false, true] {
+                    if let Some(p) = clip_asset_path(h, gif) {
+                        let _ = std::fs::remove_file(p);
+                    }
                 }
             }
         }
@@ -2749,11 +2770,8 @@ impl IslandView {
         } else {
             l.mini
         };
+        let base_closed_radii = l.closed_radii;
         l.closed = RectF::lerp(l.closed, target_mini, self.mini.value(now) as f32);
-        let osd_v = self.osd_anim.value(now).clamp(0.0, 1.0) as f32;
-        if osd_v > 0.001 {
-            l.closed = RectF::lerp(l.closed, l.osd, osd_v);
-        }
         if strip && !self.island.hidden() {
             let rev_raw = self.reveal.value(now) as f32;
             if (1.0 - rev_raw).abs() > 0.001 {
@@ -2777,6 +2795,16 @@ impl IslandView {
             l.mini = RectF::lerp(l.mini, tucked, tuck_v);
             let (ct, cb) = l.closed_radii;
             l.closed_radii = (ct * (1.0 - tuck_v), cb + (w.h * 0.5 - cb) * tuck_v);
+        }
+        // Apply OSD after reveal/tuck so volume/brightness/lock-key popups expand normally out of strip mode.
+        let osd_v = self.osd_anim.value(now).clamp(0.0, 1.0) as f32;
+        if osd_v > 0.001 {
+            l.closed = RectF::lerp(l.closed, l.osd, osd_v);
+            let (ct, cb) = l.closed_radii;
+            l.closed_radii = (
+                ct + (base_closed_radii.0 - ct) * osd_v,
+                cb + (base_closed_radii.1 - cb) * osd_v,
+            );
         }
         let h = (self.oh.value(now) as f32).clamp(32.0, l.open.h.max(32.0));
         l.open = RectF::new(l.open.x, l.open.y, l.open.w, h);
@@ -2976,7 +3004,8 @@ impl IslandView {
                 let _ = std::fs::create_dir_all(dir);
             }
             for (&hash, (png, _)) in &self.clip_images {
-                if let Some(p) = clip_png_path(hash) {
+                let gif = win::clipboard::is_gif_bytes(png);
+                if let Some(p) = clip_asset_path(hash, gif) {
                     let _ = std::fs::write(p, png);
                 }
             }
@@ -5442,13 +5471,31 @@ impl IslandView {
         let copy_png = img_meta
             .and_then(|m| self.clip_images.get(&m.hash))
             .map(|(png, _)| png.clone());
-        let dims = img_meta.map(|m| self.trf("Image {}×{}", &[Arg::Pos(&m.width.to_string()), Arg::Pos(&m.height.to_string())]));
+        let is_gif = img_meta.is_some_and(|m| m.gif);
+        let dims = img_meta.map(|m| {
+            if m.gif {
+                format!("GIF {}×{}", m.width, m.height)
+            } else {
+                self.trf("Image {}×{}", &[Arg::Pos(&m.width.to_string()), Arg::Pos(&m.height.to_string())])
+            }
+        });
+        let footer_h = 14.0 * k;
+        let body_h = (h - 10.0 * k - 3.0 * k - footer_h).max(24.0 * k);
         let body_el = if img_meta.is_some() {
             div()
-                .flex_1()
-                .min_h(px(0.0))
+                .relative()
+                .flex_none()
+                .w_full()
+                .h(px(body_h))
+                .overflow_hidden()
+                .rounded(px(5.0 * k))
                 .child(match thumb {
-                    Some(t) => img(t).size_full().rounded(px(5.0 * k)).object_fit(ObjectFit::Cover).into_any_element(),
+                    Some(t) => img(t)
+                        .w_full()
+                        .h(px(body_h))
+                        .rounded(px(5.0 * k))
+                        .object_fit(ObjectFit::Cover)
+                        .into_any_element(),
                     None => div()
                         .size_full()
                         .rounded(px(5.0 * k))
@@ -5459,15 +5506,36 @@ impl IslandView {
                         .child(Self::icon("icons/image.svg", 14.0 * k, p.dim))
                         .into_any_element(),
                 })
+                .when(is_gif, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top(px(3.0 * k))
+                            .left(px(3.0 * k))
+                            .px(px(4.0 * k))
+                            .py(px(1.0 * k))
+                            .rounded(px(3.0 * k))
+                            .bg(rgba(0x0000_00b8))
+                            .text_size(px(8.0 * k))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0xffff_ff))
+                            .child("GIF"),
+                    )
+                })
                 .into_any_element()
         } else {
             div()
-                .flex_1()
-                .min_h(px(0.0))
+                .flex_none()
+                .w_full()
+                .min_w(px(0.0))
+                .h(px(body_h))
+                .overflow_hidden()
                 .child(
                     div()
-                        .line_clamp(5)
+                        .w_full()
+                        .line_clamp(4)
                         .text_size(px(10.5 * k))
+                        .line_height(px(14.5 * k))
                         .text_color(rgb(p.text))
                         .child(preview(&text, 140)),
                 )
@@ -5475,8 +5543,10 @@ impl IslandView {
         };
         div()
             .id(("clip", id as usize))
+            .flex_none()
             .w(px(w))
             .h(px(h))
+            .overflow_hidden()
             .p(px(5.0 * k))
             .flex()
             .flex_col()
@@ -5489,7 +5559,8 @@ impl IslandView {
             .child(
                 div()
                     .flex_none()
-                    .h(px(12.0 * k))
+                    .w_full()
+                    .h(px(footer_h))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -5710,26 +5781,46 @@ impl IslandView {
                     .flex_row()
                     .items_center()
                     .gap(px(8.0 * k))
-                    .child(match thumb {
-                        Some(t) => img(t)
+                    .child(
+                        div()
+                            .relative()
                             .w(px(52.0 * k))
                             .h(px(34.0 * k))
                             .flex_none()
+                            .overflow_hidden()
                             .rounded(px(6.0 * k))
-                            .object_fit(ObjectFit::Cover)
-                            .into_any_element(),
-                        None => div()
-                            .w(px(52.0 * k))
-                            .h(px(34.0 * k))
-                            .flex_none()
-                            .rounded(px(6.0 * k))
-                            .bg(rgba(p.card))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(Self::icon("icons/image.svg", 14.0 * k, p.dim))
-                            .into_any_element(),
-                    })
+                            .child(match thumb {
+                                Some(t) => img(t)
+                                    .size_full()
+                                    .rounded(px(6.0 * k))
+                                    .object_fit(ObjectFit::Cover)
+                                    .into_any_element(),
+                                None => div()
+                                    .size_full()
+                                    .rounded(px(6.0 * k))
+                                    .bg(rgba(p.card))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(Self::icon("icons/image.svg", 14.0 * k, p.dim))
+                                    .into_any_element(),
+                            })
+                            .when(meta.gif, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(2.0 * k))
+                                        .left(px(2.0 * k))
+                                        .px(px(3.0 * k))
+                                        .rounded(px(2.5 * k))
+                                        .bg(rgba(0x0000_00b8))
+                                        .text_size(px(7.0 * k))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(0xffff_ff))
+                                        .child("GIF"),
+                                )
+                            }),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -5741,13 +5832,17 @@ impl IslandView {
                                     .truncate()
                                     .text_size(px(12.0 * k))
                                     .text_color(rgb(p.text))
-                                    .child(self.trf(
-                                        "Image {}×{}",
-                                        &[
-                                            Arg::Pos(&meta.width.to_string()),
-                                            Arg::Pos(&meta.height.to_string()),
-                                        ],
-                                    )),
+                                    .child(if meta.gif {
+                                        format!("GIF {}×{}", meta.width, meta.height)
+                                    } else {
+                                        self.trf(
+                                            "Image {}×{}",
+                                            &[
+                                                Arg::Pos(&meta.width.to_string()),
+                                                Arg::Pos(&meta.height.to_string()),
+                                            ],
+                                        )
+                                    }),
                             )
                             .child(
                                 div()

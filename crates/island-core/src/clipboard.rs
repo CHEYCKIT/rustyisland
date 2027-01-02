@@ -9,12 +9,18 @@ use serde::{Deserialize, Serialize};
 /// Anything longer is not "a clip" (a whole file pasted into an editor) and is not kept.
 pub const MAX_BYTES: usize = 64 * 1024;
 
-/// Metadata for a copied image entry; the actual PNG bytes live in the app layer.
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Metadata for a copied image or animated GIF entry; the actual image bytes live in the app layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageMeta {
     pub width: u32,
     pub height: u32,
     pub hash: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub gif: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,20 +79,37 @@ impl History {
 
     /// Adds an image copy (deduplicated by `hash`). Returns `Some(id)` when the history changed (new or moved to front).
     pub fn push_image(&mut self, width: u32, height: u32, hash: u64, at: u64, max: usize) -> Option<u64> {
+        self.push_media(width, height, hash, false, at, max)
+    }
+
+    /// Adds an animated GIF copy (deduplicated by `hash`). Returns `Some(id)` when the history changed (new or moved to front).
+    pub fn push_gif(&mut self, width: u32, height: u32, hash: u64, at: u64, max: usize) -> Option<u64> {
+        self.push_media(width, height, hash, true, at, max)
+    }
+
+    fn push_media(&mut self, width: u32, height: u32, hash: u64, gif: bool, at: u64, max: usize) -> Option<u64> {
         if width == 0 || height == 0 {
             return None;
         }
         if let Some(i) = self.entries.iter().position(|e| e.image.is_some_and(|m| m.hash == hash)) {
             let mut e = self.entries.remove(i);
             e.at = at;
+            if let Some(m) = e.image.as_mut() {
+                m.gif |= gif;
+            }
             let id = e.id;
             self.entries.insert(0, e);
             return (i != 0).then_some(id);
         }
         let id = self.next_id;
         self.next_id += 1;
-        let meta = ImageMeta { width, height, hash };
-        self.entries.insert(0, Entry { id, text: format!("Image {width}×{height}"), at, pinned: false, image: Some(meta) });
+        let meta = ImageMeta { width, height, hash, gif };
+        let label = if gif {
+            format!("GIF {width}×{height}")
+        } else {
+            format!("Image {width}×{height}")
+        };
+        self.entries.insert(0, Entry { id, text: label, at, pinned: false, image: Some(meta) });
         self.trim(max);
         Some(id)
     }
@@ -300,7 +323,7 @@ mod tests {
         let mut h = History::new();
         let id1 = h.push_image(800, 600, 0xdead_beef, 1, 2).expect("new image");
         assert_eq!(h.entries()[0].text, "Image 800×600");
-        assert_eq!(h.entries()[0].image, Some(ImageMeta { width: 800, height: 600, hash: 0xdead_beef }));
+        assert_eq!(h.entries()[0].image, Some(ImageMeta { width: 800, height: 600, hash: 0xdead_beef, gif: false }));
         assert_eq!(h.push_image(800, 600, 0xdead_beef, 2, 2), None, "same hash at front is a no-op");
         h.toggle_pin(id1);
         h.push("note", 3, 2);
@@ -316,5 +339,18 @@ mod tests {
         // JSON round-trip preserves image metadata
         let reloaded = History::from_json(&h.to_json(), 10);
         assert_eq!(reloaded.entries(), h.entries());
+    }
+
+    #[test]
+    fn gif_entries_search_dedup_and_round_trip() {
+        let mut h = History::new();
+        let id = h.push_gif(640, 360, 0xfeed_face, 10, 5).expect("new gif");
+        assert_eq!(h.entries()[0].text, "GIF 640×360");
+        assert_eq!(h.entries()[0].image, Some(ImageMeta { width: 640, height: 360, hash: 0xfeed_face, gif: true }));
+        assert_eq!(h.view("gif").len(), 1);
+        assert_eq!(h.push_gif(640, 360, 0xfeed_face, 11, 5), None);
+        let reloaded = History::from_json(&h.to_json(), 10);
+        assert_eq!(reloaded.entries(), h.entries());
+        assert!(reloaded.get(id).unwrap().image.unwrap().gif);
     }
 }
